@@ -4,7 +4,7 @@ use crate::workbook::{SharedStrings, StringTable, XlsxWorkbook};
 use anyhow::{Result, anyhow};
 use bytes::{Buf, Bytes, BytesMut};
 use crossbeam_channel::{Receiver, Sender, bounded};
-use memchr::{memchr, memchr2, memmem};
+use memchr::{memchr2, memmem};
 use polars::datatypes::PlSmallStr;
 use std::io::{BufReader, Read};
 use std::ops::Range;
@@ -313,12 +313,12 @@ fn dispatch(
 // On a partial tag, leave the cursor at its '<' for the next read.
 // Discard non-cell XML even on sheets with a large prefix or tail.
 fn next_range(buf: &[u8], cursor: &mut usize) -> Option<Range<usize>> {
-    while let Some(offset) = memchr(b'<', &buf[*cursor..]) {
+    while let Some(offset) = buf[*cursor..].iter().position(|&b| b == b'<') {
         *cursor += offset;
         let start = *cursor;
         let tag = buf.get(start..start + 3)?;
         if tag[1] == b'c' && (tag[2].is_ascii_whitespace() || tag[2] == b'>') {
-            let end = start + memchr(b'>', &buf[start..])? + 1;
+            let end = start + buf[start..].iter().position(|&b| b == b'>')? + 1;
             if buf[end - 2] == b'/' {
                 return Some(start..end);
             }
@@ -358,10 +358,21 @@ fn parse_dimensions(xml: &[u8]) -> Result<Dimensions> {
 // Cell fragment parser — zero-copy, no heap allocation in hot path
 // ------------------------------------------------------------------
 
+// The remaining slice can contain many cells, so its length cannot tell
+// us how far away the next closing tag is. A 20-byte prefix covers common
+// numeric values and shared string IDs, including <v>12345678</v></c>.
+const CELL_SCAN_PREFIX: usize = 20;
+
 // CDATA may contain literal closing tags, even across input chunks.
 fn cell_end(data: &[u8]) -> Option<usize> {
     let mut i = 0;
-    while let Some(offset) = memchr2(b'c', b'!', &data[i..]) {
+    while i < data.len() {
+        let rest = &data[i..];
+        let (head, tail) = rest.split_at(rest.len().min(CELL_SCAN_PREFIX));
+        let offset = head
+            .iter()
+            .position(|&b| matches!(b, b'c' | b'!'))
+            .or_else(|| memchr2(b'c', b'!', tail).map(|n| head.len() + n))?;
         i += offset;
         if i >= 2 && data[i - 2..].starts_with(b"</c>") {
             return Some(i + 2);
@@ -376,13 +387,30 @@ fn cell_end(data: &[u8]) -> Option<usize> {
     None
 }
 
+// For slices of known length, one 16-byte NEON vector was the crossover
+// on Apple Silicon. memchr selects the available backend on other CPUs.
+const TEXT_SEARCH_THRESHOLD: usize = 16;
+
+#[inline]
+fn has_xml_marker(bytes: &[u8], other: u8) -> bool {
+    if bytes.len() < TEXT_SEARCH_THRESHOLD {
+        bytes.iter().any(|&b| b == b'&' || b == other)
+    } else {
+        memchr2(b'&', other, bytes).is_some()
+    }
+}
+
 fn parse_cell_fragment(
     raw: &[u8],
     _idx: usize,
     preserve_numeric_lexemes: bool,
 ) -> Result<Cell<Data>> {
-    let (tag, body) =
-        raw.split_at(memchr(b'>', raw).ok_or_else(|| anyhow!("Unclosed cell tag"))? + 1);
+    let (tag, body) = raw.split_at(
+        raw.iter()
+            .position(|&b| b == b'>')
+            .ok_or_else(|| anyhow!("Unclosed cell tag"))?
+            + 1,
+    );
     let pos = extract_r_attr(tag)?;
     let t_attr = extract_t_attr(tag);
 
@@ -396,10 +424,10 @@ fn parse_cell_fragment(
     let simple = body
         .strip_prefix(b"<v>")
         .and_then(|v| v.strip_suffix(b"</v></c>"));
-    let val = if let Some(v) = simple.filter(|v| memchr2(b'&', b'<', v).is_none()) {
+    let val = if let Some(v) = simple.filter(|v| !has_xml_marker(v, b'<')) {
         Some(v)
     } else if t_attr == Some(b"inlineStr")
-        || memchr2(b'&', b'!', raw).is_some()
+        || has_xml_marker(raw, b'!')
         || find_subsequence(raw, b"<is>").is_some()
     {
         let mut xml = quick_xml::Reader::from_reader(raw);
@@ -480,7 +508,7 @@ fn parse_cell_fragment(
 }
 
 fn extract_r_attr(raw: &[u8]) -> Result<(u32, u32)> {
-    if let Some(start) = find_subsequence(raw, b"r=\"") {
+    if let Some(start) = find_attribute(raw, b"r=\"") {
         let start = start + 3;
         if let Some(end) = raw[start..].iter().position(|&b| b == b'"') {
             let a1 = &raw[start..start + end];
@@ -491,7 +519,7 @@ fn extract_r_attr(raw: &[u8]) -> Result<(u32, u32)> {
 }
 
 fn extract_t_attr(raw: &[u8]) -> Option<&[u8]> {
-    if let Some(start) = find_subsequence(raw, b"t=\"") {
+    if let Some(start) = find_attribute(raw, b"t=\"") {
         let start = start + 3;
         if let Some(end) = raw[start..].iter().position(|&b| b == b'"') {
             return Some(&raw[start..start + end]);
@@ -507,6 +535,11 @@ fn extract_v_value(raw: &[u8]) -> Option<&[u8]> {
     Some(&raw[content_start..content_start + v_close])
 }
 
+#[inline]
+fn find_attribute(haystack: &[u8], needle: &[u8; 3]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     memmem::find(haystack, needle)
 }
@@ -520,6 +553,35 @@ mod tests {
     use std::time::Instant;
 
     const TEST_FILE: &str = "../test_100w_60c.xlsx";
+
+    #[test]
+    fn search_thresholds_preserve_xml_markers_and_cell_boundaries() -> Result<()> {
+        for len in [0, 1, 14, 15, 16, 17, 19, 20, 21, 31, 32, 33, 128, 4096] {
+            for other in [b'<', b'!'] {
+                let mut text = vec![b'x'; len];
+                assert!(!has_xml_marker(&text, other));
+                for pos in [0, len / 2, len.saturating_sub(1)] {
+                    if pos < len {
+                        for marker in [b'&', other] {
+                            text[pos] = marker;
+                            assert!(has_xml_marker(&text, other));
+                        }
+                        text[pos] = b'x';
+                    }
+                }
+            }
+            let filler = "x".repeat(len);
+            let xml = format!(r#"<c r="A1" t="str"><v>{filler}<![CDATA[</c>]]>&amp;中</v></c>"#);
+            let mut cursor = 0;
+            let range = next_range(xml.as_bytes(), &mut cursor).unwrap();
+            assert_eq!(range, 0..xml.len());
+            let cell = parse_cell_fragment(xml.as_bytes(), 0, false)?;
+            assert_eq!(String::from(cell), format!("{filler}</c>&中"));
+            let invalid = format!(r#"<c r="A1" t="str"><v>{filler}&bad;</v></c>"#);
+            assert!(parse_cell_fragment(invalid.as_bytes(), 0, false).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn reverse_batch_completion_preserves_cells_and_errors() -> Result<()> {

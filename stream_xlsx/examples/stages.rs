@@ -42,12 +42,24 @@ fn main() -> anyhow::Result<()> {
             "strings" => {
                 let wb = XlsxWorkbook::open_fast(path)?;
                 wb.init()?;
-                let s = wb.strings().unwrap();
+                let s = wb.string_table().unwrap();
                 println!(
                     "strings {} text_bytes {} index_bytes {} {:.4}s",
+                    s.len(),
+                    s.text_bytes(),
+                    s.index_bytes(),
+                    start.elapsed().as_secs_f64()
+                );
+            }
+            "legacy" => {
+                let wb = XlsxWorkbook::open_fast(path)?;
+                wb.init()?;
+                let s = wb.strings().unwrap();
+                println!(
+                    "legacy {} text_bytes {} extra_index_bytes {} {:.4}s",
                     s.offsets.len(),
                     s.buffer.len(),
-                    s.offsets.len() * 8,
+                    std::mem::size_of_val(s.offsets.as_slice()),
                     start.elapsed().as_secs_f64()
                 );
             }
@@ -68,7 +80,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 println!("scan {cells} cells {:.4}s", start.elapsed().as_secs_f64());
             }
-            _ => anyhow::bail!("expected zip, strings, scan or frame"),
+            _ => anyhow::bail!("expected zip, strings, legacy, scan or frame"),
         }
     }
     Ok(())

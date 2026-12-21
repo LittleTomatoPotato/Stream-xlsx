@@ -1,6 +1,6 @@
 # stream_xlsx
 
-流式 xlsx 读取器,支持 Rust 库、CLI 工具和 Python 绑定。基于 quick-xml + zlib-rs 实现真正的流式解析,**不一次性将整张表载入内存**。
+流式 XLSX 读取器，支持 Rust 库、CLI 和 Python 绑定。工作表按批读取，共享字符串表在工作簿内复用。Apple Silicon 上的 macOS 使用系统 zlib，其他平台默认使用 zlib-rs。
 
 ## 特点
 
@@ -344,56 +344,25 @@ TypedCols (按类型 zero-copy 存储)
    Polars DataFrame
 ```
 
-### fast 模式:并发解析
+### fast 模式的并发与顺序
 
-fast 模式在 default 模式基础上,加上 `min(8, cores/2)` worker 线程并发解析单元格
-(运行时通过 `std::thread::available_parallelism()` 取核心数,8 和 `cores/2` 取较小值,可通过 `--fast-parallelism` 显式覆盖):
+后台线程解压工作表，扫描线程用 `memchr` 找到单元格边界。每批默认最多 1,000 个单元格，同一批共享一块 `Bytes` 数据。解析线程按队列积压情况启动，默认上限为可用核心数的一半，最少 1 个，最多 8 个。
 
+扫描线程按文件顺序为每个批次分配一个独立的返回通道。即使后面的批次先完成，消费者也会先读完前面的批次。有界队列限制等待交付的批次数。
+
+### 共享字符串与内存
+
+普通和快速模式都把字符串正文连续存储，每条索引只记录一个 4 字节的结束位置。相邻位置相等表示空字符串。正文总长度限于 `u32` 可表示的字节数，超限会返回错误。
+
+Rust 调用方可在 `workbook.init()?` 后用 `workbook.string_table().unwrap().get(index)` 查询字符串。两个工作表读取器也提供 `reader.string_table().get(index)`。返回的 `&str` 直接引用原始正文。
+
+原有 `strings()` 仍返回带有公开 `offsets: Vec<(u32, u32)>` 的表。第一次调用会生成并缓存兼容索引，额外占用每条 8 字节，正文仍然共享。常规 DataFrame 和 Python 读取不生成该索引。
+
+可用以下命令分别测量 ZIP 读取、共享字符串初始化、单元格扫描和 DataFrame 构建。各阶段独立打开工作簿，耗时不能相加。测量峰值内存时每次只传一个模式，用 `legacy` 单独测旧接口。
+
+```bash
+cargo run --release -p stream_xlsx --example stages -- data.xlsx zip strings scan frame
 ```
-ZIP file
-   │  后台解压线程
-   ▼
-单线程 scanner (split boundaries + memchr)
-   │  按 CHUNK_SIZE (默认 1000 cells) 切分
-   ▼
-crossbeam channel
-   │  queue capacity = parallelism × 1 + 1 (天然背压)
-   ▼
-┌──────────┬──────────┬───── ┬──────────┐
-│ worker 1 │ worker 2 │ ... │ worker N │   (N = min(8, cores/2))
-└──────────┴──────────┴───── ┴──────────┘
-   │  并发解析各 cell 字节
-   ▼
-result channel
-   │
-   ▼
-main thread (按 seq 顺序重组 + 输出 DataFrame)
-```
-
-关键技术点:
-- **scanner 与解压并行**:scanner 单线程扫 XML 边界,worker 解析纯 CPU 任务
-- **CHUNK_SIZE=1000**:每个 chunk 包含 1000 cells,在 channel 往返开销和 worker 利用率之间取得平衡
-- **天然背压**:queue 容量 = parallelism + 1,worker 满载时 scanner 自动阻塞
-
-#### 已知瓶颈:chunk 切分
-
-实测将 `--fast-parallelism` 从 1 调到 8,fast 模式的吞吐变化很小(~3x 加速已基本吃尽
-worker 池能贡献的上限,继续堆 worker 不再变快),说明瓶颈不在 worker 侧,而在
-**单线程 scanner 的 chunk 切分**。
-
-曾尝试用 `memchr` 加速边界扫描,实际比当前实现还慢,推测原因是:
-- 切分过程中需要把每个 chunk 区间 `to_vec` 拷贝成独立 buffer 交给 worker
-- 大文件下切分次数极多(每 1000 cells 一次),频繁的小块分配/拷贝是主要开销
-
-这意味着两点:
-- **当前 fast 模式已基本贴近"切分 + 解析"两阶段的理论上限**,再要提速必须
-  解决切分侧分配问题——例如 zero-copy `Bytes` / `BytesMut` 切片,或把切分逻辑
-  移进 worker 让解压直接落到 per-worker buffer
-- **sharedStrings 也是边解压边解析的同类管线**——一旦切分提速,共享字符串的
-  fast 路径可以同步受益,因为它和 sheet XML 共用同一套切分 / 派发机制
-
-有兴趣的同学可以从 `stream_xlsx/src/sheet_fast.rs` 的 scanner 入手,尝试用
-`bytes::Bytes` / `bytes::BytesMut` 替换 `to_vec` 路径。
 
 ### 零拷贝 DataFrame 构建
 
@@ -414,21 +383,9 @@ worker 池能贡献的上限,继续堆 worker 不再变快),说明瓶颈不在 w
 原有便捷接口与 Python `has_header=True` 保持单行行为，不会自动识别多级标题；`skip_rows` 只跳过数据行。
 Rust 调用方可使用上面的显式表头计划 API，当前 Python 尚未暴露它。
 
-### fast 模式共享字符串解析是简化版
+### 复杂共享字符串
 
-为追求速度,fast 模式只识别最简单的 `<si><t>...</t></si>` 模式。**遇到以下情况会**回退**到 default 模式的 streaming quick-xml 解析器**:
-
-| XML 模式 | 示例 | fast 模式行为 |
-|----------|------|--------------|
-| 富文本(rich text) | `<si><r><t>bold</t></r><r><t>normal</t></r></si>` | ❌ 回退 |
-| CDATA 区段 | `<si><t><![CDATA[<value>]]></t></si>` | ❌ 回退 |
-| XML 实体 | `<si><t>a &amp; b</t></si>` | ❌ 回退 |
-| 多 `<t>` 节点 | `<si><t>part1</t><t>part2</t></si>` | ❌ 回退 |
-| 简单纯文本 | `<si><t>hello</t></si>` | ✅ 走快路径 |
-
-**实际影响**:绝大多数由 Excel / WPS / Google Sheets 生成的 xlsx 文件用 simple 模式,fast 路径可覆盖 99%+ 场景。回退到 slow path 仅在共享字符串表本身较慢,**不影响 95% 时间的 sheet XML 解析**(那才是 fast 模式的真正优化点)。
-
-如确需 fast 模式处理上述复杂情况,可手动将 xlsx 的 `sharedStrings.xml` "扁平化"(用 LibreOffice 重新保存通常就够了)。
+快速模式按块扫描简单文本。遇到富文本、CDATA 或实体引用时，会重新打开共享字符串表并用 quick-xml 解析。工作表本身仍可并发读取。
 
 ## 构建
 

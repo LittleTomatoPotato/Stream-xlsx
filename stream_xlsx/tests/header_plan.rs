@@ -914,3 +914,80 @@ fn fast_batches_report_truncation_after_complete_cells() -> anyhow::Result<()> {
     assert!(fast.next_cell().is_err());
     Ok(())
 }
+
+#[test]
+fn compact_shared_strings_work_with_both_readers_and_strict_batches() -> anyhow::Result<()> {
+    use stream_xlsx::{
+        DataFrameIter, sheet_fast::SheetFastReader, xlsx_stream_lm::XlsxStreamReader,
+    };
+    let sheet = worksheet(
+        "A1:A4",
+        r#"<row r="1"><c r="A1" t="s"><v>0</v></c></row>
+        <row r="2"><c r="A2" t="s"><v>2</v></c></row>
+        <row r="3"><c r="A3" t="s"><v>1</v></c></row>
+        <row r="4"><c r="A4" t="s"><v>2</v></c></row>"#,
+        &[],
+    );
+    for empty in ["<si><t></t></si>", "<si/>"] {
+        let xml = format!(
+            "<sst><si><t>Label</t></si>{empty}<si><t>长字符串 long shared value</t></si></sst>"
+        );
+        let fixture = XlsxFixture::with_strings(&[("Sheet1", &sheet)], Some(&xml))?;
+        for fast in [false, true] {
+            let wb = if fast {
+                Arc::new(XlsxWorkbook::open_fast(&fixture.0)?)
+            } else {
+                fixture.open()?
+            };
+            let strict = StrictDataFrameIter::from_workbook_with_schema(
+                Some(1),
+                wb.clone(),
+                None,
+                Some(0),
+                true,
+                None,
+                schema([("Label", DataType::String)]),
+                fast,
+                None,
+            )?;
+            let inferred = DataFrameIter::from_workbook(
+                Some(1),
+                wb.clone(),
+                None,
+                Some(0),
+                true,
+                None,
+                fast,
+                None,
+            )?;
+            let table = wb.string_table().unwrap();
+            assert_eq!(table.index_bytes(), 12);
+            assert_eq!(table.get(1), Some(""));
+            assert_eq!(table.get(3), None);
+            let legacy = wb.strings().unwrap();
+            assert_eq!(legacy.offsets[1], (5, 0));
+            assert!(Arc::ptr_eq(
+                legacy,
+                SheetFastReader::from_workbook(wb.clone(), None, None, None)?.strings()
+            ));
+            assert!(Arc::ptr_eq(
+                legacy,
+                XlsxStreamReader::from_workbook(wb.clone(), None, None)?.strings()
+            ));
+            let a = strict.collect::<anyhow::Result<Vec<_>>>()?;
+            let b = inferred.collect::<anyhow::Result<Vec<_>>>()?;
+            drop(wb);
+            for frames in [a, b] {
+                assert_eq!(frames.len(), 3);
+                for (df, value) in frames.iter().zip([
+                    "长字符串 long shared value",
+                    "",
+                    "长字符串 long shared value",
+                ]) {
+                    assert_eq!(df.column("Label")?.str()?.get(0), Some(value));
+                }
+            }
+        }
+    }
+    Ok(())
+}

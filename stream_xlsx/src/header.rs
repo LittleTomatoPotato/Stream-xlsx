@@ -249,7 +249,7 @@ pub fn inspect_header_plan(
         if position.0 < options.skip_top_rows {
             continue;
         }
-        if !cell_has_value(cell.get_value(), reader.strings())? {
+        if !cell_has_value(cell.get_value(), reader.string_table())? {
             continue;
         }
         let first_row = *first_header_row.get_or_insert(position.0);
@@ -263,7 +263,7 @@ pub fn inspect_header_plan(
                 return Err(anyhow!("表头单元格包含 Excel 错误"));
             }
             let value =
-                crate::df_iter::cell_value_to_header(cell.into_value(), Some(reader.strings()));
+                crate::df_iter::cell_value_to_header(cell.into_value(), reader.string_table());
             if position.0 == data_start - 1 {
                 deepest_right =
                     Some(deepest_right.map_or(position.1, |right: u32| right.max(position.1)));
@@ -290,7 +290,7 @@ pub fn inspect_header_plan(
     )
 }
 
-fn cell_has_value(data: &Data, strings: &crate::workbook::SharedStrings) -> Result<bool> {
+fn cell_has_value(data: &Data, strings: &crate::workbook::StringTable) -> Result<bool> {
     Ok(match data {
         Data::Empty => false,
         Data::String(value) | Data::DateTimeIso(value) | Data::DurationIso(value) => {
@@ -298,8 +298,7 @@ fn cell_has_value(data: &Data, strings: &crate::workbook::SharedStrings) -> Resu
         }
         Data::SharedStringRef(index) => {
             strings
-                .offsets
-                .get(*index)
+                .bounds(*index)
                 .ok_or_else(|| anyhow!("单元格引用了不存在的 shared string"))?
                 .1
                 > 0

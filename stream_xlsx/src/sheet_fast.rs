@@ -1,6 +1,6 @@
 use crate::excel_types::{Cell, Data, Dimensions};
 use crate::utils::*;
-use crate::workbook::{SharedStrings, XlsxWorkbook};
+use crate::workbook::{SharedStrings, StringTable, XlsxWorkbook};
 use anyhow::{Result, anyhow};
 use bytes::{Buf, Bytes, BytesMut};
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -73,7 +73,7 @@ pub struct SheetFastReader {
     pending: std::vec::IntoIter<ParsedCell>,
     total_cells: usize,
     _handles: Vec<std::thread::JoinHandle<()>>,
-    strings: Arc<SharedStrings>,
+    strings: Arc<StringTable>,
     dimensions: Dimensions,
 }
 
@@ -151,7 +151,7 @@ impl SheetFastReader {
             let n = f.read(&mut head)?;
             parse_dimensions(&head[..n]).unwrap_or_default()
         };
-        let strings = Arc::clone(workbook.strings().unwrap());
+        let strings = Arc::clone(workbook.string_table().unwrap());
 
         let queue_cap = config.queue_cap();
         let (task_tx, task_rx) = bounded::<Task>(queue_cap);
@@ -257,7 +257,12 @@ impl SheetFastReader {
         self.dimensions
     }
 
+    /// Compatibility view. Prefer string_table() for low-memory lookup.
     pub fn strings(&self) -> &Arc<SharedStrings> {
+        self.strings.legacy()
+    }
+
+    pub fn string_table(&self) -> &Arc<StringTable> {
         &self.strings
     }
 
@@ -554,10 +559,7 @@ mod tests {
             pending: Vec::new().into_iter(),
             total_cells: 0,
             _handles: Vec::new(),
-            strings: Arc::new(SharedStrings {
-                buffer: polars_buffer::Buffer::from_vec(Vec::new()),
-                offsets: Vec::new(),
-            }),
+            strings: Arc::new(StringTable::default()),
             dimensions: Dimensions::default(),
         };
         for index in 0..6 {

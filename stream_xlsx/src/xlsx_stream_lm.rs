@@ -1,7 +1,7 @@
 /// 默认采用256KB作为内存切片的默认值, 后续可以考虑添加一个新的后台线程读取前N的块,记录最大值 暂时不做过度优化自动处理切片大小节省内存
 use crate::excel_types::{Cell, Data, Dimensions};
 use crate::utils::*;
-use crate::workbook::{SharedStrings, XlsxWorkbook};
+use crate::workbook::{SharedStrings, StringTable, XlsxWorkbook};
 use anyhow::{Result, anyhow};
 use bytes::{Bytes, BytesMut};
 use polars::datatypes::PlSmallStr;
@@ -176,7 +176,7 @@ fn read_sheet_chunks(
 /// 3. 主线程用 quick-xml 从 channel 上逐事件解析 `<row>` / `<c>`。
 pub struct XlsxStreamReader {
     xml: Reader<ChannelReader>,
-    strings: Arc<SharedStrings>,
+    strings: Arc<StringTable>,
     strings_count: usize,
     cell_xf_is_date: Arc<Vec<bool>>,
     #[allow(dead_code)]
@@ -296,8 +296,8 @@ impl XlsxStreamReader {
 
         Ok(Self {
             xml,
-            strings: Arc::clone(workbook.strings().unwrap()),
-            strings_count: workbook.strings().unwrap().offsets.len(),
+            strings: Arc::clone(workbook.string_table().unwrap()),
+            strings_count: workbook.string_table().unwrap().len(),
             cell_xf_is_date: {
                 let cell_xfs = workbook.cell_xfs().unwrap();
                 let custom = workbook.custom_date_numfmts().unwrap();
@@ -337,7 +337,12 @@ impl XlsxStreamReader {
         self.dimensions
     }
 
+    /// Compatibility view. Prefer string_table() for low-memory lookup.
     pub fn strings(&self) -> &Arc<SharedStrings> {
+        self.strings.legacy()
+    }
+
+    pub fn string_table(&self) -> &Arc<StringTable> {
         &self.strings
     }
 

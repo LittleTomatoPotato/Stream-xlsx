@@ -1,7 +1,7 @@
 use crate::{
     excel_types::{Cell, Data, Dimensions},
     sheet_fast::SheetFastReader,
-    workbook::{SharedStrings, XlsxWorkbook},
+    workbook::{SharedStrings, StringTable, XlsxWorkbook},
     xlsx_stream_lm::XlsxStreamReader,
 };
 use polars::prelude::*;
@@ -306,39 +306,34 @@ impl TypedCol {
 
     /// 推入一个 shared string 引用，利用 Arrow StringView 直接引用外部 buffer，零拷贝。
     pub fn push_shared_string_ref(&mut self, idx: usize, strings: &SharedStrings) {
-        let _ = self.push_shared_string_ref_checked(idx, strings);
+        self.push_string_view(&strings.buffer, strings.offsets.get(idx).copied());
     }
 
-    /// 与 `push_shared_string_ref` 相同，但返回索引是否有效，供严格模式报错。
-    fn push_shared_string_ref_checked(&mut self, idx: usize, strings: &SharedStrings) -> bool {
+    fn push_string_view(
+        &mut self,
+        buffer: &polars_buffer::Buffer<u8>,
+        bounds: Option<(u32, u32)>,
+    ) -> bool {
+        let Some((offset, len)) = bounds else {
+            if matches!(self, Self::String(_) | Self::AnyValue(_)) {
+                self.push_null();
+            }
+            return false;
+        };
+        let start = offset as usize;
+        let slice = &buffer[start..start + len as usize];
         match self {
             Self::String(arr) => {
-                if let Some((offset, len)) = strings.offsets.get(idx) {
-                    let offset_usize = *offset as usize;
-                    let len_usize = *len as usize;
-                    let slice = &strings.buffer[offset_usize..offset_usize + len_usize];
-                    let view = View::new_from_bytes(slice, 0, *offset);
-                    arr.push_view(view, std::slice::from_ref(&strings.buffer));
-                    true
-                } else {
-                    arr.push_null();
-                    false
-                }
+                arr.push_view(
+                    View::new_from_bytes(slice, 0, offset),
+                    std::slice::from_ref(buffer),
+                );
+                true
             }
             Self::AnyValue(v) => {
-                if let Some((offset, len)) = strings.offsets.get(idx) {
-                    let offset_usize = *offset as usize;
-                    let len_usize = *len as usize;
-                    let s = std::str::from_utf8(
-                        &strings.buffer[offset_usize..offset_usize + len_usize],
-                    )
-                    .unwrap_or_default();
-                    v.push(AnyValue::StringOwned(PlSmallStr::from_str(s)));
-                    true
-                } else {
-                    v.push(AnyValue::Null);
-                    false
-                }
+                let s = std::str::from_utf8(slice).unwrap_or_default();
+                v.push(AnyValue::StringOwned(PlSmallStr::from_str(s)));
+                true
             }
             _ => false,
         }
@@ -767,6 +762,15 @@ impl TypedCols {
     }
 
     pub fn push_cell(&mut self, cell: Cell<Data>, batch_row: usize) -> anyhow::Result<()> {
+        self.push_cell_with_table(cell, batch_row, None)
+    }
+
+    fn push_cell_with_table(
+        &mut self,
+        cell: Cell<Data>,
+        batch_row: usize,
+        table: Option<&StringTable>,
+    ) -> anyhow::Result<()> {
         let (_, y) = cell.get_position();
         let y = y as usize;
 
@@ -791,8 +795,8 @@ impl TypedCols {
                 (TypedCol::String(values), Data::SharedStringRef(i))
                     if values.len() == batch_row =>
                 {
-                    if let Some(strings) = &self.strings {
-                        col.push_shared_string_ref(*i, strings);
+                    if let Some(table) = table {
+                        col.push_string_view(&table.buffer, table.bounds(*i));
                         return Ok(());
                     }
                 }
@@ -847,7 +851,9 @@ impl TypedCols {
         if is_null {
             self.cols[y].push_null();
         } else if let Data::SharedStringRef(idx) = &data {
-            if let Some(strings) = &self.strings {
+            if let Some(table) = table {
+                self.cols[y].push_string_view(&table.buffer, table.bounds(*idx));
+            } else if let Some(strings) = &self.strings {
                 self.cols[y].push_shared_string_ref(*idx, strings);
             } else {
                 self.cols[y].push_null();
@@ -956,7 +962,14 @@ impl TypedCols {
         source_to_output: &[usize],
         is_1904: bool,
     ) -> anyhow::Result<()> {
-        self.push_cell_strict_with_numeric_adapter(cell, batch_row, source_to_output, is_1904, None)
+        self.push_cell_strict_with_numeric_adapter(
+            cell,
+            batch_row,
+            source_to_output,
+            is_1904,
+            None,
+            None,
+        )
     }
 
     fn push_cell_strict_with_numeric_adapter(
@@ -966,6 +979,7 @@ impl TypedCols {
         source_to_output: &[usize],
         is_1904: bool,
         numeric_adapter: Option<&dyn StrictNumericReadAdapter>,
+        table: Option<&StringTable>,
     ) -> anyhow::Result<()> {
         let (row, source_col) = cell.get_position();
         let source_col = source_col as usize;
@@ -979,7 +993,6 @@ impl TypedCols {
             .as_ref()
             .expect("固定 Schema 的列类型必须预先初始化");
         let field_name = self.headers[output_col].as_str();
-        let strings = self.strings.as_deref();
         let numeric_override = match (numeric_adapter, cell.get_value(), dtype) {
             (
                 Some(adapter),
@@ -1171,10 +1184,10 @@ impl TypedCols {
             if !matches!(dtype, DataType::String) {
                 return Err(type_mismatch("String"));
             }
-            let strings = strings.ok_or_else(|| {
+            let table = table.ok_or_else(|| {
                 anyhow::anyhow!("严格读取共享字符串失败：工作簿尚未初始化 sharedStrings")
             })?;
-            if !col.push_shared_string_ref_checked(*idx, strings) {
+            if !col.push_string_view(&table.buffer, table.bounds(*idx)) {
                 return Err(anyhow::anyhow!(
                     "严格读取失败：单元格 {}（字段 '{}'）引用了不存在的共享字符串索引 {}",
                     cell_reference(row, source_col as u32),
@@ -1318,20 +1331,9 @@ impl TypedCols {
 }
 
 /// 将单元格 Data 解析为 header 字符串，shared string 会查表解析为实际内容。
-pub(crate) fn cell_value_to_header(data: Data, strings: Option<&Arc<SharedStrings>>) -> String {
+pub(crate) fn cell_value_to_header(data: Data, strings: &StringTable) -> String {
     match data {
-        Data::SharedStringRef(idx) => {
-            if let Some(s) = strings {
-                if let Some((offset, len)) = s.offsets.get(idx) {
-                    let start = *offset as usize;
-                    let end = start + *len as usize;
-                    return std::str::from_utf8(&s.buffer[start..end])
-                        .unwrap_or_default()
-                        .to_string();
-                }
-            }
-            String::new()
-        }
+        Data::SharedStringRef(idx) => strings.get(idx).unwrap_or_default().to_owned(),
         other => other.into(),
     }
 }
@@ -1357,10 +1359,10 @@ impl SheetReader {
         }
     }
 
-    fn strings(&self) -> &Arc<SharedStrings> {
+    fn strings(&self) -> &Arc<StringTable> {
         match self {
-            Self::Stream(r) => r.strings(),
-            Self::Fast(r) => r.strings(),
+            Self::Stream(r) => r.string_table(),
+            Self::Fast(r) => r.string_table(),
         }
     }
 }
@@ -2059,7 +2061,7 @@ impl DataFrameIter<false> {
                 continue;
             }
             if let Data::SharedStringRef(index) = &data
-                && self.reader.strings().offsets.get(*index).is_none()
+                && *index >= self.reader.strings().len()
             {
                 return Err(anyhow::anyhow!(
                     "工作表 '{sheet}'：单元格 {} 引用了不存在的 shared string",
@@ -2356,8 +2358,7 @@ impl<const STRICT_SCHEMA: bool> DataFrameIter<STRICT_SCHEMA> {
             start: (0, 0),
             end: (dim.end.0, plan.header_plan().columns().len() as u32 - 1),
         });
-        let mut cols = TypedCols::new(&column_dim, batch_size);
-        cols.strings = Some(Arc::clone(reader.strings()));
+        let cols = TypedCols::new(&column_dim, batch_size);
         let mut skip_rows_sorted: Vec<u32> = skip_rows
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default();
@@ -2445,7 +2446,6 @@ impl<const STRICT_SCHEMA: bool> DataFrameIter<STRICT_SCHEMA> {
         let dim = self.reader.dimensions();
         let batch_size = self.cols.batch_size;
         self.cols = TypedCols::new(&dim, batch_size);
-        self.cols.strings = Some(Arc::clone(self.reader.strings()));
         self.cell_cache = None;
         self.batch_start_row = None;
         self.current_row_count = 0;
@@ -2497,7 +2497,7 @@ impl<const STRICT_SCHEMA: bool> DataFrameIter<STRICT_SCHEMA> {
             };
             return Ok(());
         }
-        let strings = self.cols.strings.clone();
+        let strings = Arc::clone(self.reader.strings());
         let first_cell = loop {
             match self.reader.next_cell()? {
                 Some(cell) if cell.get_position().0 < self.skip_top_rows => continue,
@@ -2662,9 +2662,11 @@ impl<const STRICT_SCHEMA: bool> DataFrameIter<STRICT_SCHEMA> {
                 &self.source_to_output,
                 self.is_1904,
                 self.numeric_adapter.as_deref(),
+                Some(self.reader.strings()),
             )
         } else {
-            self.cols.push_cell(cell, batch_row)
+            self.cols
+                .push_cell_with_table(cell, batch_row, Some(self.reader.strings()))
         }
     }
 

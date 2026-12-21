@@ -11,8 +11,14 @@ polars-buffer = "0.55.2"
 memchr = "2.8"
 quick-xml = "0.39"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 bytes = "1.11.1"
 atoi_simd = "0.18.1"
 fast-float = "0.2.0"
 crossbeam-channel = "0.5"
+
+# Apple's system zlib was faster on arm64. Keep the portable backend elsewhere.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

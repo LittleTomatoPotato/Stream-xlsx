@@ -43,18 +43,93 @@ pub struct SharedStrings {
     pub offsets: Vec<(u32, u32)>, // (offset, length)
 }
 
+/// Concatenated UTF-8 text with one exclusive end per entry. Equal
+/// consecutive ends represent empty strings. The public pair-based table
+/// is built only when a caller requests the legacy strings() interface.
+#[derive(Debug, Default)]
+pub struct StringTable {
+    pub(crate) buffer: Buffer<u8>,
+    ends: Vec<u32>,
+    legacy: OnceLock<Arc<SharedStrings>>,
+}
+
+impl StringTable {
+    fn new(bytes: Vec<u8>, ends: Vec<u32>) -> Self {
+        Self {
+            buffer: Buffer::from_vec(bytes),
+            ends,
+            legacy: OnceLock::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+    pub fn text_bytes(&self) -> usize {
+        self.buffer.len()
+    }
+    pub fn index_bytes(&self) -> usize {
+        std::mem::size_of_val(self.ends.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn bounds(&self, index: usize) -> Option<(u32, u32)> {
+        let end = *self.ends.get(index)?;
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        Some((start, end - start))
+    }
+
+    pub fn get(&self, index: usize) -> Option<&str> {
+        let (start, len) = self.bounds(index)?;
+        std::str::from_utf8(&self.buffer[start as usize..(start + len) as usize]).ok()
+    }
+
+    pub(crate) fn legacy(&self) -> &Arc<SharedStrings> {
+        self.legacy.get_or_init(|| {
+            let mut start = 0;
+            let offsets = self
+                .ends
+                .iter()
+                .map(|&end| {
+                    let pair = (start, end - start);
+                    start = end;
+                    pair
+                })
+                .collect();
+            Arc::new(SharedStrings {
+                buffer: self.buffer.clone(),
+                offsets,
+            })
+        })
+    }
+}
+
+// Reject overflow before appending instead of silently wrapping offsets.
+fn append_string(buffer: &mut Vec<u8>, ends: &mut Vec<u32>, bytes: &[u8]) -> Result<()> {
+    let end = buffer
+        .len()
+        .checked_add(bytes.len())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| anyhow!("Shared string text exceeds the 32-bit Arrow offset limit"))?;
+    buffer.extend_from_slice(bytes);
+    ends.push(end);
+    Ok(())
+}
+
 /// 工作簿级共享数据，解析 sheet 列表立即完成，strings/styles 惰性加载。
 #[derive(Debug)]
 pub struct XlsxWorkbook {
     path: PathBuf,
-    strings: OnceLock<Arc<SharedStrings>>,
+    strings: OnceLock<Arc<StringTable>>,
     cell_xfs: OnceLock<Arc<Vec<u32>>>,
     custom_date_numfmts: OnceLock<Arc<HashSet<u32>>>,
     sheets: OrderdSheets,
     /// Excel 工作簿是否使用 1904 日期系统。
     is_1904: bool,
-    /// If true, decompress sharedStrings.xml fully into memory and parse with
-    /// a byte scanner (~5× faster, ~+2-4GB peak memory).
+    /// Stream shared strings through the concurrent byte scanner.
     fast_shared_strings: bool,
 }
 
@@ -66,7 +141,7 @@ impl XlsxWorkbook {
     }
 
     /// Open workbook in fast mode.
-    /// sharedStrings.xml is fully decompressed then byte-scanned.
+    /// Decompression overlaps with scanning bounded chunks.
     pub fn open_fast<P: AsRef<Path>>(path: P) -> Result<Self> {
         Self::open_with_mode(path, true, true)
     }
@@ -140,7 +215,13 @@ impl XlsxWorkbook {
         &self.path
     }
 
+    /// Compatibility view. Allocates a pair per string once, sharing text.
     pub fn strings(&self) -> Option<&Arc<SharedStrings>> {
+        self.string_table().map(|s| s.legacy())
+    }
+
+    /// Indexed lookup without materializing the compatibility view.
+    pub fn string_table(&self) -> Option<&Arc<StringTable>> {
         self.strings.get()
     }
 
@@ -275,13 +356,10 @@ impl XlsxWorkbook {
         Ok((sheets, is_1904))
     }
 
-    fn read_shared_strings<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<SharedStrings> {
+    fn read_shared_strings<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<StringTable> {
         match archive.by_name("xl/sharedStrings.xml") {
             Ok(file) => Self::parse_shared_strings_xml(file),
-            Err(zip::result::ZipError::FileNotFound) => Ok(SharedStrings {
-                buffer: Buffer::from_vec(Vec::new()),
-                offsets: Vec::new(),
-            }),
+            Err(zip::result::ZipError::FileNotFound) => Ok(StringTable::default()),
             Err(error) => Err(error.into()),
         }
     }
@@ -289,7 +367,7 @@ impl XlsxWorkbook {
     /// Concurrent fast path: background thread decompresses sharedStrings.xml
     /// while the main thread parses chunks via a bounded channel.
     /// Overlaps I/O and CPU; total time drops to ~max(decompress, parse).
-    fn parse_shared_strings_concurrent(path: &Path) -> Result<SharedStrings> {
+    fn parse_shared_strings_concurrent(path: &Path) -> Result<StringTable> {
         // Probe uncompressed size so we can pre-allocate the text buffer.
         let uncompressed_size = {
             let file = std::fs::File::open(path)?;
@@ -359,10 +437,7 @@ impl XlsxWorkbook {
             .join()
             .map_err(|e| anyhow!("Decompress thread panicked: {:?}", e))??;
 
-        Ok(SharedStrings {
-            buffer: Buffer::from_vec(buffer),
-            offsets,
-        })
+        Ok(StringTable::new(buffer, offsets))
     }
 
     #[cfg(test)]
@@ -472,7 +547,7 @@ impl XlsxWorkbook {
     }
 
     /// Fallback: full quick-xml parser for complex sharedStrings.
-    fn parse_shared_strings_xml<R: Read>(reader: R) -> Result<SharedStrings> {
+    fn parse_shared_strings_xml<R: Read>(reader: R) -> Result<StringTable> {
         let mut buffer = Vec::with_capacity(64 * 1024);
         let mut offsets = Vec::new();
         let mut reader = Reader::from_reader(BufReader::with_capacity(256 * 1024, reader));
@@ -483,16 +558,16 @@ impl XlsxWorkbook {
         loop {
             buf.clear();
             match reader.read_event_into(&mut buf) {
+                Ok(Event::Empty(e)) if e.local_name().as_ref() == b"si" => {
+                    append_string(&mut buffer, &mut offsets, b"")?;
+                }
                 Ok(Event::Start(e)) if e.local_name().as_ref() == b"si" => {
                     in_si = true;
                     current_text.clear();
                 }
                 Ok(Event::End(e)) if e.local_name().as_ref() == b"si" => {
                     in_si = false;
-                    let start = buffer.len() as u32;
-                    let bytes = current_text.as_bytes();
-                    buffer.extend_from_slice(bytes);
-                    offsets.push((start, bytes.len() as u32));
+                    append_string(&mut buffer, &mut offsets, current_text.as_bytes())?;
                     current_text.clear();
                 }
                 Ok(Event::Start(e)) if e.local_name().as_ref() == b"t" && in_si => {
@@ -509,10 +584,7 @@ impl XlsxWorkbook {
                 _ => {}
             }
         }
-        Ok(SharedStrings {
-            buffer: Buffer::from_vec(buffer),
-            offsets,
-        })
+        Ok(StringTable::new(buffer, offsets))
     }
 }
 
@@ -605,6 +677,24 @@ mod tests {
     }
 
     #[test]
+    fn compact_strings_keep_empty_entries_and_share_legacy_text() -> Result<()> {
+        let xml = "<sst><si/><si><t>中</t></si><si><t/></si><si><t>&amp;</t></si><si/></sst>";
+        let table = XlsxWorkbook::parse_shared_strings_xml(xml.as_bytes())?;
+        assert_eq!(table.ends, [0, 3, 3, 4, 4]);
+        assert_eq!(table.index_bytes(), 20);
+        assert_eq!(table.get(usize::MAX), None);
+        for (i, value) in ["", "中", "", "&", ""].iter().enumerate() {
+            assert_eq!(table.get(i), Some(*value));
+        }
+        assert!(table.legacy.get().is_none());
+        let original = table.legacy();
+        assert_eq!(original.offsets, [(0, 0), (0, 3), (3, 0), (3, 1), (4, 0)]);
+        assert_eq!(original.buffer.as_ptr(), table.buffer.as_ptr());
+        assert!(Arc::ptr_eq(original, table.legacy()));
+        Ok(())
+    }
+
+    #[test]
     fn shared_string_size_hint_is_bounded() {
         assert_eq!(
             shared_string_capacity(br#"<sst uniqueCount="3">"#, 100),
@@ -635,7 +725,7 @@ mod tests {
                 expected.buffer.as_slice(),
                 "split {split}"
             );
-            assert_eq!(offsets, expected.offsets, "split {split}");
+            assert_eq!(offsets, expected.ends, "split {split}");
         }
         Ok(())
     }
@@ -1451,7 +1541,7 @@ fn shared_string_capacity(head: &[u8], size: usize) -> (usize, usize) {
 fn process_complete_sis_concurrent(
     data: &[u8],
     buffer: &mut Vec<u8>,
-    offsets: &mut Vec<(u32, u32)>,
+    offsets: &mut Vec<u32>,
     at_eof: bool,
 ) -> Result<usize> {
     let mut i = 0;
@@ -1466,13 +1556,12 @@ fn process_complete_sis_concurrent(
                 break;
             };
             if rest[len..].starts_with(b"</t></si>") {
-                offsets.push((buffer.len() as u32, len as u32));
-                buffer.extend_from_slice(&rest[..len]);
+                append_string(buffer, offsets, &rest[..len])?;
                 i += b"<si><t>".len() + len + b"</t></si>".len();
                 continue;
             }
         }
-        let si_pos = match find_subsequence(&data[i..], b"<si>") {
+        let si_pos = match memchr::memmem::find(&data[i..], b"<si") {
             Some(p) => p,
             None => {
                 if at_eof {
@@ -1481,6 +1570,15 @@ fn process_complete_sis_concurrent(
                 break;
             }
         };
+        // Never skip an empty <si/>: doing so shifts every later index.
+        // Leave incomplete opening tags for the next chunk.
+        let tag = &data[i + si_pos..];
+        if tag.len() < 4 && !at_eof {
+            break;
+        }
+        if !tag.starts_with(b"<si>") {
+            return Err(anyhow!("Shared string tag needs XML parsing"));
+        }
         let si_content_start = i + si_pos + 4;
         let si_end = match find_subsequence(&data[si_content_start..], b"</si>") {
             Some(p) => p,
@@ -1504,7 +1602,7 @@ fn process_complete_sis_concurrent(
         let t_pos = match find_subsequence(si_content, b"<t") {
             Some(p) => p,
             None => {
-                offsets.push((buffer.len() as u32, 0));
+                offsets.push(buffer.len() as u32);
                 i = si_content_start + si_end + 5;
                 continue;
             }
@@ -1521,7 +1619,7 @@ fn process_complete_sis_concurrent(
             return Err(anyhow!("Unclosed <t> tag"));
         }
         if t_start > t_pos + 2 && si_content[t_start - 1] == b'/' {
-            offsets.push((buffer.len() as u32, 0));
+            offsets.push(buffer.len() as u32);
             i = si_content_start + si_end + 5;
             continue;
         }
@@ -1542,9 +1640,7 @@ fn process_complete_sis_concurrent(
             return Err(anyhow!("XML entity in text not supported in fast path"));
         }
 
-        let start = buffer.len() as u32;
-        buffer.extend_from_slice(text);
-        offsets.push((start, t_end as u32));
+        append_string(buffer, offsets, text)?;
 
         i = si_content_start + si_end + 5;
     }

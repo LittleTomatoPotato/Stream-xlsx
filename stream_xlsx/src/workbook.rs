@@ -112,28 +112,19 @@ impl XlsxWorkbook {
             return Ok(());
         }
 
-        if self.fast_shared_strings {
-            // Concurrent fast path: decompress in a background thread while the
-            // main thread parses.  Falls back to serial fast path on error.
-            match Self::parse_shared_strings_concurrent(&self.path) {
-                Ok(strings) => {
-                    let _ = self.strings.set(Arc::new(strings));
-                }
-                Err(_e) => {
-                    let file = std::fs::File::open(&self.path)?;
-                    let reader = BufReader::new(file);
-                    let mut archive = ZipArchive::new(reader)?;
-                    let strings = Arc::new(Self::read_shared_strings(&mut archive, true)?);
-                    let _ = self.strings.set(strings);
-                }
-            }
-        } else {
+        // A complex string requires the XML reader. Retrying the same byte
+        // scan on the entire decompressed file only repeats work and wastes RAM.
+        let read_xml = || {
             let file = std::fs::File::open(&self.path)?;
-            let reader = BufReader::new(file);
-            let mut archive = ZipArchive::new(reader)?;
-            let strings = Arc::new(Self::read_shared_strings(&mut archive, false)?);
-            let _ = self.strings.set(strings);
-        }
+            let mut archive = ZipArchive::new(BufReader::new(file))?;
+            Self::read_shared_strings(&mut archive)
+        };
+        let strings = if self.fast_shared_strings {
+            Self::parse_shared_strings_concurrent(&self.path).or_else(|_| read_xml())?
+        } else {
+            read_xml()?
+        };
+        let _ = self.strings.set(Arc::new(strings));
 
         // read_styles is fast enough to stay serial; open a fresh archive.
         let file = std::fs::File::open(&self.path)?;
@@ -284,43 +275,14 @@ impl XlsxWorkbook {
         Ok((sheets, is_1904))
     }
 
-    fn read_shared_strings<R: Read + Seek>(
-        archive: &mut ZipArchive<R>,
-        fast: bool,
-    ) -> Result<SharedStrings> {
-        let mut file = match archive.by_name("xl/sharedStrings.xml") {
-            Ok(f) => f,
-            Err(_) => {
-                return Ok(SharedStrings {
-                    buffer: Buffer::from_vec(Vec::new()),
-                    offsets: Vec::new(),
-                });
-            }
-        };
-
-        if fast {
-            // Fast path: pre-allocate exact capacity to avoid Vec reallocations
-            // (which were causing the ~5GB peak), then scan in-place.
-            let uncompressed_size = file.size() as usize;
-            let mut xml = if uncompressed_size > 0 {
-                Vec::with_capacity(uncompressed_size)
-            } else {
-                // Data descriptor: size unknown until read. Use compressed size × 5 as heuristic.
-                let estimated = (file.compressed_size() as usize).saturating_mul(5);
-                Vec::with_capacity(estimated.max(64 * 1024))
-            };
-            file.read_to_end(&mut xml)?;
-            match Self::parse_shared_strings_fast(xml) {
-                Ok(result) => return Ok(result),
-                Err(_) => {
-                    // The in-place scan may already have overwritten earlier XML.
-                    drop(file);
-                    Self::read_shared_strings(archive, false)
-                }
-            }
-        } else {
-            // Low-memory mode: stream via quick-xml (default).
-            Self::parse_shared_strings_xml(file)
+    fn read_shared_strings<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<SharedStrings> {
+        match archive.by_name("xl/sharedStrings.xml") {
+            Ok(file) => Self::parse_shared_strings_xml(file),
+            Err(zip::result::ZipError::FileNotFound) => Ok(SharedStrings {
+                buffer: Buffer::from_vec(Vec::new()),
+                offsets: Vec::new(),
+            }),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -345,25 +307,42 @@ impl XlsxWorkbook {
             let reader = BufReader::new(file);
             let mut archive = ZipArchive::new(reader)?;
             let mut file = archive.by_name("xl/sharedStrings.xml")?;
-            let mut chunk = vec![0u8; 8 * 1024 * 1024];
             loop {
-                let n = file.read(&mut chunk)?;
-                if n == 0 {
+                let chunk = read_zip_chunk(&mut file, 256 * 1024)?;
+                if chunk.is_empty() {
                     break;
                 }
-                if tx.send(chunk[..n].to_vec()).is_err() {
+
+                if tx.send(chunk).is_err() {
                     break;
                 }
             }
             Ok(())
         });
 
-        let mut buffer = Vec::with_capacity(uncompressed_size / 2);
-        let mut offsets = Vec::with_capacity(uncompressed_size / 32);
+        let mut buffer = Vec::new();
+        let mut offsets = Vec::new();
         let mut accumulate = Vec::new();
 
-        while let Ok(data) = rx.recv() {
-            accumulate.extend_from_slice(&data);
+        let mut text_hint = 0;
+        for (index, data) in rx.into_iter().enumerate() {
+            if index == 0 {
+                let (text, count) = shared_string_capacity(&data, uncompressed_size);
+                text_hint = text;
+                buffer.try_reserve_exact(text.min(uncompressed_size / 2))?;
+                offsets.try_reserve_exact(count)?;
+            }
+            if accumulate.is_empty() {
+                accumulate = data;
+            } else {
+                accumulate.extend_from_slice(&data);
+            }
+            // Extend to the estimated payload only when needed. In particular,
+            // avoid doubling a multi-GiB allocation near the last few chunks.
+            if text_hint > buffer.capacity() && buffer.capacity() - buffer.len() < accumulate.len()
+            {
+                buffer.try_reserve_exact(text_hint - buffer.len())?;
+            }
             let processed =
                 process_complete_sis_concurrent(&accumulate, &mut buffer, &mut offsets, false)?;
             if processed > 0 {
@@ -386,7 +365,8 @@ impl XlsxWorkbook {
         })
     }
 
-    /// Fast path: scan raw bytes for `<si><t>...</t></si>` patterns.
+    #[cfg(test)]
+    /// Benchmark baseline: scan raw bytes for `<si><t>...</t></si>` patterns.
     /// In-place: reuses the decompressed XML buffer, eliminating the extra
     /// 2GB buffer allocation. With exact-capacity pre-allocation peak memory
     /// stays at ~2.4 GB (2 GB xml + 430 MB offsets) instead of ~5 GB.
@@ -622,6 +602,42 @@ mod tests {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn shared_string_size_hint_is_bounded() {
+        assert_eq!(
+            shared_string_capacity(br#"<sst uniqueCount="3">"#, 100),
+            (52, 3)
+        );
+        for head in [
+            r#"<sst uniqueCount="999999999">"#,
+            "<sst>",
+            r#"<sst uniqueCount="bad">"#,
+            "<ss",
+        ] {
+            assert_eq!(shared_string_capacity(head.as_bytes(), 100), (50, 3));
+        }
+    }
+
+    #[test]
+    fn shared_strings_survive_every_chunk_boundary() -> Result<()> {
+        let xml = "<sst><si><t>one</t></si><si><t>你好</t></si><si><t></t></si><si><t>four</t></si></sst>".as_bytes();
+        let expected = XlsxWorkbook::parse_shared_strings_xml(xml)?;
+        for split in 0..=xml.len() {
+            let mut bytes = Vec::new();
+            let mut offsets = Vec::new();
+            let consumed =
+                process_complete_sis_concurrent(&xml[..split], &mut bytes, &mut offsets, false)?;
+            process_complete_sis_concurrent(&xml[consumed..], &mut bytes, &mut offsets, true)?;
+            assert_eq!(
+                bytes.as_slice(),
+                expected.buffer.as_slice(),
+                "split {split}"
+            );
+            assert_eq!(offsets, expected.offsets, "split {split}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1404,6 +1420,31 @@ mod tests {
     }
 }
 
+// Each plain <si><t>...</t></si> contributes 16 bytes of markup.
+// uniqueCount is a sizing hint only. Bound it by the actual XML size and
+// allow both vectors to grow normally on missing or inaccurate metadata.
+fn shared_string_capacity(head: &[u8], size: usize) -> (usize, usize) {
+    let mut xml = Reader::from_reader(head);
+    while let Ok(event) = xml.read_event() {
+        match event {
+            Event::Start(tag) if tag.local_name().as_ref() == b"sst" => {
+                if let Some(n) = get_attribute(&tag, b"uniqueCount")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n > 0 && n <= size / 16)
+                {
+                    return (size - 16 * n, n);
+                }
+                break;
+            }
+            Event::Eof | Event::Start(_) => break,
+            _ => {}
+        }
+    }
+    (size / 2, size / 32)
+}
+
 /// Streaming byte-scanner for `<si><t>...</t></si>` used by the concurrent
 /// fast path.  Performs the same safety checks as `parse_shared_strings_fast`
 /// so that malformed input can be rejected and the caller may fall back.
@@ -1415,6 +1456,22 @@ fn process_complete_sis_concurrent(
 ) -> Result<usize> {
     let mut i = 0;
     while i < data.len() {
+        // Common unformatted run. Search for either a tag or an entity
+        // in one SIMD pass. Only consume a complete, literal <si>.
+        if let Some(rest) = data[i..].strip_prefix(b"<si><t>") {
+            let Some(len) = memchr::memchr2(b'<', b'&', rest) else {
+                if at_eof {
+                    return Err(anyhow!("Incomplete shared string at EOF"));
+                }
+                break;
+            };
+            if rest[len..].starts_with(b"</t></si>") {
+                offsets.push((buffer.len() as u32, len as u32));
+                buffer.extend_from_slice(&rest[..len]);
+                i += b"<si><t>".len() + len + b"</t></si>".len();
+                continue;
+            }
+        }
         let si_pos = match find_subsequence(&data[i..], b"<si>") {
             Some(p) => p,
             None => {

@@ -2,18 +2,19 @@ use crate::excel_types::{Cell, Data, Dimensions};
 use crate::utils::*;
 use crate::workbook::{SharedStrings, XlsxWorkbook};
 use anyhow::{Result, anyhow};
-use bytes::{Bytes, BytesMut};
-use crossbeam_channel::bounded;
+use bytes::{Buf, Bytes, BytesMut};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use memchr::{memchr, memchr2, memmem};
 use polars::datatypes::PlSmallStr;
-use std::collections::HashMap;
 use std::io::{BufReader, Read};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 /// Fast mode 运行时配置
 #[derive(Clone, Debug)]
 pub struct FastConfig {
-    /// 并发解析线程数
+    /// 解析线程上限。根据等待解析的批次数启动线程，空闲时阻塞等待。
     pub parallelism: usize,
     /// 每个 chunk 包含的 cell 数，批量处理以减少管道往返
     pub chunk_size: usize,
@@ -41,7 +42,7 @@ impl FastConfig {
             parallelism: (cores / 2).clamp(1, 8),
             chunk_size: 1000,
             queue_cap_mul: 1,
-            temp_size: 1024 * 1024,
+            temp_size: 128 * 1024,
             buf_size: 1024 * 1024,
         }
     }
@@ -59,13 +60,18 @@ impl Default for FastConfig {
 
 type ParsedCell = Result<Cell<Data>>;
 
+type Batch = Vec<ParsedCell>;
+
+struct Task {
+    data: Bytes,
+    cells: Vec<Range<usize>>,
+    reply: Sender<Batch>,
+}
+
 pub struct SheetFastReader {
-    result_rx: crossbeam_channel::Receiver<Vec<(usize, ParsedCell)>>,
-    next_expected: usize,
+    ordered: Receiver<Result<Receiver<Batch>>>,
+    pending: std::vec::IntoIter<ParsedCell>,
     total_cells: usize,
-    buffer: HashMap<usize, ParsedCell>,
-    pending: Vec<(usize, ParsedCell)>,
-    pending_idx: usize,
     _handles: Vec<std::thread::JoinHandle<()>>,
     strings: Arc<SharedStrings>,
     dimensions: Dimensions,
@@ -148,214 +154,99 @@ impl SheetFastReader {
         let strings = Arc::clone(workbook.strings().unwrap());
 
         let queue_cap = config.queue_cap();
-        let (task_tx, task_rx) = bounded(queue_cap);
-        let (result_tx, result_rx) = bounded(queue_cap);
+        let (task_tx, task_rx) = bounded::<Task>(queue_cap);
+        let (order_tx, ordered) = bounded(queue_cap);
         let mut handles = Vec::new();
-
-        let parallelism = config.parallelism;
         let chunk_size = config.chunk_size;
         let temp_size = config.temp_size;
         let buf_size = config.buf_size;
 
-        // 2. 解压 + 扫描 + dispatch 线程（单线程，边读边扫）
-        let path2 = path.to_path_buf();
-        let sheet_path2 = sheet_path.clone();
+        // Decompression, boundary scanning and parsing can progress independently.
+        let (data_tx, data_rx) = bounded(2);
+        let path = path.to_path_buf();
         handles.push(std::thread::spawn(move || {
-            let file = std::fs::File::open(&path2).unwrap();
-            let reader = BufReader::with_capacity(buf_size, file);
-            let mut archive = zip::ZipArchive::new(reader).unwrap();
-            let mut f = archive.by_name(&sheet_path2).unwrap();
-            let mut accumulate = BytesMut::with_capacity(8 * 1024 * 1024);
-            let mut temp = vec![0u8; temp_size];
-            let mut seq = 0usize;
-            let mut chunk: Vec<(usize, Bytes)> = Vec::with_capacity(chunk_size);
+            let read = || -> Result<()> {
+                let reader = BufReader::with_capacity(buf_size, std::fs::File::open(path)?);
+                let mut archive = zip::ZipArchive::new(reader)?;
+                let mut file = archive.by_name(&sheet_path)?;
+                loop {
+                    let data = read_zip_chunk(&mut file, temp_size)?;
+                    if data.is_empty() {
+                        break;
+                    }
 
-            loop {
-                let n = f.read(&mut temp).unwrap();
-                if n == 0 {
-                    break;
-                }
-
-                accumulate.extend_from_slice(&temp[..n]);
-                let mut i = 0;
-
-                while i + 2 < accumulate.len() {
-                    if accumulate[i] == b'<'
-                        && accumulate[i + 1] == b'c'
-                        && (accumulate[i + 2] == b' ' || accumulate[i + 2] == b'>')
-                    {
-                        let c_start = i;
-                        let mut j = i + 2;
-                        let mut self_closing = false;
-
-                        while j + 1 < accumulate.len() {
-                            if accumulate[j] == b'/' && accumulate[j + 1] == b'>' {
-                                self_closing = true;
-                                j += 2;
-                                break;
-                            }
-                            if accumulate[j] == b'>' {
-                                j += 1;
-                                break;
-                            }
-                            j += 1;
-                        }
-
-                        if self_closing {
-                            if c_start > 0 {
-                                let _garbage = accumulate.split_to(c_start);
-                                j -= c_start;
-                            }
-                            let cell = accumulate.split_to(j).freeze();
-                            chunk.push((seq, cell));
-                            seq += 1;
-                            i = 0;
-                            if chunk.len() >= chunk_size {
-                                let old =
-                                    std::mem::replace(&mut chunk, Vec::with_capacity(chunk_size));
-                                if task_tx.send(old).is_err() {
-                                    return;
-                                }
-                            }
-                            continue;
-                        }
-
-                        if j >= accumulate.len() {
-                            break;
-                        }
-
-                        let Some(end) = cell_end(&accumulate[j..]) else {
-                            break;
-                        };
-                        j += end;
-
-                        if c_start > 0 {
-                            let _garbage = accumulate.split_to(c_start);
-                            j -= c_start;
-                        }
-                        let cell = accumulate.split_to(j).freeze();
-                        chunk.push((seq, cell));
-                        seq += 1;
-                        i = 0;
-                        if chunk.len() >= chunk_size {
-                            let old = std::mem::replace(&mut chunk, Vec::with_capacity(chunk_size));
-                            if task_tx.send(old).is_err() {
-                                return;
-                            }
-                        }
-                    } else {
-                        i += 1;
+                    if data_tx.send(Ok(data)).is_err() {
+                        break;
                     }
                 }
-
-                // break 后，丢弃已扫描的垃圾，保留不完整 cell
-                if i > 0 && i < accumulate.len() {
-                    let _garbage = accumulate.split_to(i);
-                }
+                Ok(())
+            };
+            if let Err(err) = read() {
+                let _ = data_tx.send(Err(err));
             }
-
-            // 最终扫描：read 返回 0 后处理剩余数据
-            let mut i = 0;
-            while i + 2 < accumulate.len() {
-                if accumulate[i] == b'<'
-                    && accumulate[i + 1] == b'c'
-                    && (accumulate[i + 2] == b' ' || accumulate[i + 2] == b'>')
-                {
-                    let c_start = i;
-                    let mut j = i + 2;
-                    let mut self_closing = false;
-
-                    while j + 1 < accumulate.len() {
-                        if accumulate[j] == b'/' && accumulate[j + 1] == b'>' {
-                            self_closing = true;
-                            j += 2;
-                            break;
-                        }
-                        if accumulate[j] == b'>' {
-                            j += 1;
-                            break;
-                        }
-                        j += 1;
-                    }
-
-                    if self_closing {
-                        if c_start > 0 {
-                            let _garbage = accumulate.split_to(c_start);
-                            j -= c_start;
-                        }
-                        let cell = accumulate.split_to(j).freeze();
-                        chunk.push((seq, cell));
-                        seq += 1;
-                        i = 0;
-                        if chunk.len() >= chunk_size {
-                            let old = std::mem::replace(&mut chunk, Vec::with_capacity(chunk_size));
-                            if task_tx.send(old).is_err() {
-                                return;
+        }));
+        let limit = config.parallelism;
+        handles.push(std::thread::spawn(move || {
+            std::thread::scope(move |scope| {
+                let mut workers = 0;
+                let mut submit = |data, cells| {
+                    // Grow only when previous batches still await a worker.
+                    // Surplus workers park in recv, without polling or timers.
+                    if workers < limit && (workers == 0 || task_tx.len() >= workers.min(queue_cap))
+                    {
+                        let tasks = task_rx.clone();
+                        let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                            parse_tasks(tasks, preserve_numeric_lexemes)
+                        });
+                        match worker {
+                            Ok(_) => workers += 1,
+                            Err(err) if workers == 0 => {
+                                let _ = order_tx.send(Err(err.into()));
+                                return false;
                             }
+                            Err(_) => {}
                         }
-                        continue;
                     }
-
-                    if j >= accumulate.len() {
-                        break;
-                    }
-
-                    let Some(end) = cell_end(&accumulate[j..]) else {
-                        break;
-                    };
-                    j += end;
-
-                    if c_start > 0 {
-                        let _garbage = accumulate.split_to(c_start);
-                        j -= c_start;
-                    }
-                    let cell = accumulate.split_to(j).freeze();
-                    chunk.push((seq, cell));
-                    seq += 1;
-                    i = 0;
-                    if chunk.len() >= chunk_size {
-                        let old = std::mem::replace(&mut chunk, Vec::with_capacity(chunk_size));
-                        if task_tx.send(old).is_err() {
+                    dispatch(data, cells, &task_tx, &order_tx)
+                };
+                let mut buf = BytesMut::new();
+                for data in data_rx {
+                    match data {
+                        Ok(bytes) => buf.extend_from_slice(&bytes),
+                        Err(err) => {
+                            let _ = order_tx.send(Err(err));
                             return;
                         }
                     }
-                } else {
-                    i += 1;
+                    let mut consumed = 0;
+                    let mut cells = Vec::with_capacity(chunk_size.min(buf.len() / 32));
+                    while let Some(range) = next_range(&buf, &mut consumed) {
+                        consumed = range.end;
+                        cells.push(range);
+                        if cells.len() == chunk_size {
+                            if !submit(buf.split_to(consumed).freeze(), cells) {
+                                return;
+                            }
+                            consumed = 0;
+                            cells = Vec::with_capacity(chunk_size);
+                        }
+                    }
+                    if cells.is_empty() {
+                        buf.advance(consumed);
+                    } else if !submit(buf.split_to(consumed).freeze(), cells) {
+                        return;
+                    }
                 }
-            }
-
-            if !chunk.is_empty() {
-                let _ = task_tx.send(chunk);
-            }
+                if buf.starts_with(b"<c") {
+                    let _ = order_tx.send(Err(anyhow!("Incomplete cell at end of worksheet")));
+                }
+            });
         }));
 
-        // 3. 工作线程（N 个）：解析 cell fragment
-        for _ in 0..parallelism {
-            let task_rx2 = task_rx.clone();
-            let result_tx2 = result_tx.clone();
-            handles.push(std::thread::spawn(move || {
-                while let Ok(chunk) = task_rx2.recv() {
-                    let mut batch = Vec::with_capacity(chunk.len());
-                    for (seq, raw) in chunk {
-                        let cell = parse_cell_fragment(&raw, seq, preserve_numeric_lexemes);
-                        batch.push((seq, cell));
-                    }
-                    if result_tx2.send(batch).is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
-        drop(task_rx);
-        drop(result_tx);
-
         Ok(Self {
-            result_rx,
-            next_expected: 0,
+            ordered,
+            pending: Vec::new().into_iter(),
             total_cells: 0,
-            buffer: HashMap::new(),
-            pending: Vec::new(),
-            pending_idx: 0,
             _handles: handles,
             strings,
             dimensions,
@@ -376,61 +267,62 @@ impl SheetFastReader {
 
     /// Consume the next cell in strict ascending index order.
     pub fn next_cell(&mut self) -> Result<Option<Cell<Data>>> {
-        if self.total_cells > 0 && self.next_expected >= self.total_cells {
+        if let Some(cell) = self.pending.next() {
+            return cell.map(Some);
+        }
+        let Ok(reply) = self.ordered.recv() else {
             return Ok(None);
-        }
-
-        // 1) 优先从 pending batch 顺序消费
-        if self.pending_idx < self.pending.len() {
-            let (seq, _) = self.pending[self.pending_idx];
-            if seq == self.next_expected {
-                let cell = std::mem::replace(
-                    &mut self.pending[self.pending_idx].1,
-                    Ok(Cell::new((0, 0), Data::Empty)),
-                );
-                self.pending_idx += 1;
-                self.next_expected += 1;
-                return cell.map(Some);
-            }
-            self.pending.clear();
-            self.pending_idx = 0;
-        }
-
-        // 2) 检查排序缓冲
-        if let Some(cell) = self.buffer.remove(&self.next_expected) {
-            self.next_expected += 1;
-            return cell.map(Some);
-        }
-
-        // 3) 从结果管道 recv batch
-        while let Ok(mut batch) = self.result_rx.recv() {
-            if batch.is_empty() {
-                continue;
-            }
-            if batch[0].0 == self.next_expected {
-                let cell = std::mem::replace(&mut batch[0].1, Ok(Cell::new((0, 0), Data::Empty)));
-                self.pending = batch;
-                self.pending_idx = 1;
-                self.next_expected += 1;
-                return cell.map(Some);
-            }
-            for (seq, cell) in batch {
-                self.buffer.insert(seq, cell);
-            }
-            if let Some(cell) = self.buffer.remove(&self.next_expected) {
-                self.next_expected += 1;
-                return cell.map(Some);
-            }
-        }
-
-        // 4) 管道已关闭，最后检查缓冲
-        if let Some(cell) = self.buffer.remove(&self.next_expected) {
-            self.next_expected += 1;
-            return cell.map(Some);
-        }
-
-        Ok(None)
+        };
+        self.pending = reply?
+            .recv()
+            .map_err(|_| anyhow!("Sheet parser stopped before completing a batch"))?
+            .into_iter();
+        self.pending.next().transpose()
     }
+}
+
+fn parse_tasks(tasks: Receiver<Task>, preserve_numeric_lexemes: bool) {
+    for Task { data, cells, reply } in tasks {
+        let batch = cells
+            .into_iter()
+            .map(|range| parse_cell_fragment(&data[range], 0, preserve_numeric_lexemes))
+            .collect();
+        if reply.send(batch).is_err() {
+            break;
+        }
+    }
+}
+
+// Queue one reply slot per batch in input order. A slow batch applies backpressure
+// through the bounded queue, without hashing or copying individual cells.
+fn dispatch(
+    data: Bytes,
+    cells: Vec<Range<usize>>,
+    tasks: &Sender<Task>,
+    order: &Sender<Result<Receiver<Batch>>>,
+) -> bool {
+    let (reply, slot) = bounded(1);
+    order.send(Ok(slot)).is_ok() && tasks.send(Task { data, cells, reply }).is_ok()
+}
+
+// On a partial tag, leave the cursor at its '<' for the next read.
+// Discard non-cell XML even on sheets with a large prefix or tail.
+fn next_range(buf: &[u8], cursor: &mut usize) -> Option<Range<usize>> {
+    while let Some(offset) = memchr(b'<', &buf[*cursor..]) {
+        *cursor += offset;
+        let start = *cursor;
+        let tag = buf.get(start..start + 3)?;
+        if tag[1] == b'c' && (tag[2].is_ascii_whitespace() || tag[2] == b'>') {
+            let end = start + memchr(b'>', &buf[start..])? + 1;
+            if buf[end - 2] == b'/' {
+                return Some(start..end);
+            }
+            return Some(start..end + cell_end(&buf[end..])?);
+        }
+        *cursor += 1;
+    }
+    *cursor = buf.len();
+    None
 }
 
 // ------------------------------------------------------------------
@@ -464,13 +356,13 @@ fn parse_dimensions(xml: &[u8]) -> Result<Dimensions> {
 // CDATA may contain literal closing tags, even across input chunks.
 fn cell_end(data: &[u8]) -> Option<usize> {
     let mut i = 0;
-    while let Some(offset) = data[i..].iter().position(|&b| b == b'<') {
+    while let Some(offset) = memchr2(b'c', b'!', &data[i..]) {
         i += offset;
-        if data[i..].starts_with(b"</c>") {
-            return Some(i + 4);
+        if i >= 2 && data[i - 2..].starts_with(b"</c>") {
+            return Some(i + 2);
         }
-        if data[i..].starts_with(b"<![CDATA[") {
-            i += 9;
+        if i > 0 && data[i - 1..].starts_with(b"<![CDATA[") {
+            i += 8;
             i += find_subsequence(&data[i..], b"]]>")? + 3;
         } else {
             i += 1;
@@ -484,19 +376,25 @@ fn parse_cell_fragment(
     _idx: usize,
     preserve_numeric_lexemes: bool,
 ) -> Result<Cell<Data>> {
-    let pos = extract_r_attr(raw)?;
-    let t_attr = extract_t_attr(raw);
+    let (tag, body) =
+        raw.split_at(memchr(b'>', raw).ok_or_else(|| anyhow!("Unclosed cell tag"))? + 1);
+    let pos = extract_r_attr(tag)?;
+    let t_attr = extract_t_attr(tag);
 
-    if is_self_closing(raw) {
+    if raw.ends_with(b"/>") {
         return Ok(Cell::new(pos, Data::Empty));
     }
 
     // Keep the byte-only path for ordinary numeric cells. For complex
     // values, let the same XML reader as streaming mode join all events.
     let decoded;
-    let val = if t_attr == Some(b"inlineStr")
-        || raw.contains(&b'&')
-        || raw.contains(&b'!')
+    let simple = body
+        .strip_prefix(b"<v>")
+        .and_then(|v| v.strip_suffix(b"</v></c>"));
+    let val = if let Some(v) = simple.filter(|v| memchr2(b'&', b'<', v).is_none()) {
+        Some(v)
+    } else if t_attr == Some(b"inlineStr")
+        || memchr2(b'&', b'!', raw).is_some()
         || find_subsequence(raw, b"<is>").is_some()
     {
         let mut xml = quick_xml::Reader::from_reader(raw);
@@ -597,21 +495,6 @@ fn extract_t_attr(raw: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn is_self_closing(raw: &[u8]) -> bool {
-    if let Some(c_pos) = find_subsequence(raw, b"<c") {
-        let rest = &raw[c_pos + 2..];
-        for i in 0..rest.len().saturating_sub(1) {
-            if rest[i] == b'/' && rest[i + 1] == b'>' {
-                return true;
-            }
-            if rest[i] == b'>' {
-                return false;
-            }
-        }
-    }
-    false
-}
-
 fn extract_v_value(raw: &[u8]) -> Option<&[u8]> {
     let v_open = find_subsequence(raw, b"<v>")?;
     let content_start = v_open + 3;
@@ -620,9 +503,7 @@ fn extract_v_value(raw: &[u8]) -> Option<&[u8]> {
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memmem::find(haystack, needle)
 }
 
 // ------------------------------------------------------------------
@@ -634,6 +515,61 @@ mod tests {
     use std::time::Instant;
 
     const TEST_FILE: &str = "../test_100w_60c.xlsx";
+
+    #[test]
+    fn reverse_batch_completion_preserves_cells_and_errors() -> Result<()> {
+        let (tasks, work) = bounded(3);
+        let (order, ordered) = bounded(3);
+        for id in 0..3 {
+            assert!(dispatch(
+                Bytes::from(vec![id; 2]),
+                vec![0..1, 1..2],
+                &tasks,
+                &order
+            ));
+        }
+        drop(tasks);
+        drop(order);
+
+        // Force C, B, A completion without depending on scheduler timing.
+        // Every reply must fit in its own slot before the consumer starts.
+        let jobs: Vec<_> = work.iter().collect();
+        for task in jobs.into_iter().rev() {
+            let batch = task
+                .cells
+                .into_iter()
+                .map(|range| {
+                    let index = u32::from(task.data[range.start]) * 2 + range.start as u32;
+                    if index == 3 {
+                        Err(anyhow!("error in B"))
+                    } else {
+                        Ok(Cell::new((index, 0), Data::Int(index.into())))
+                    }
+                })
+                .collect();
+            task.reply.try_send(batch).unwrap();
+        }
+        let mut reader = SheetFastReader {
+            ordered,
+            pending: Vec::new().into_iter(),
+            total_cells: 0,
+            _handles: Vec::new(),
+            strings: Arc::new(SharedStrings {
+                buffer: polars_buffer::Buffer::from_vec(Vec::new()),
+                offsets: Vec::new(),
+            }),
+            dimensions: Dimensions::default(),
+        };
+        for index in 0..6 {
+            if index == 3 {
+                assert_eq!(reader.next_cell().unwrap_err().to_string(), "error in B");
+            } else {
+                assert_eq!(reader.next_cell()?.unwrap().get_position(), (index, 0));
+            }
+        }
+        assert!(reader.next_cell()?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn fast_parser_preserves_untyped_numeric_lexemes() {

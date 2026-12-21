@@ -770,6 +770,36 @@ impl TypedCols {
         let (_, y) = cell.get_position();
         let y = y as usize;
 
+        // Dense, already typed columns can append directly to the Arrow
+        // builders. Sparse rows and type changes still use inference below.
+        if let Some(col) = self.cols.get_mut(y) {
+            match (&mut *col, cell.get_value()) {
+                (TypedCol::Int64(values, valid), Data::Int(v)) if values.len() == batch_row => {
+                    values.push(*v);
+                    valid.push(true);
+                    return Ok(());
+                }
+                (TypedCol::Float64(values, valid), Data::Float(v)) if values.len() == batch_row => {
+                    values.push(*v);
+                    valid.push(true);
+                    return Ok(());
+                }
+                (TypedCol::String(values), Data::String(v)) if values.len() == batch_row => {
+                    values.push_value(v);
+                    return Ok(());
+                }
+                (TypedCol::String(values), Data::SharedStringRef(i))
+                    if values.len() == batch_row =>
+                {
+                    if let Some(strings) = &self.strings {
+                        col.push_shared_string_ref(*i, strings);
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // 动态扩展列
         if y >= self.cols.len() {
             let start = self.cols.len();
@@ -2757,8 +2787,7 @@ pub fn df_iter(
     )
 }
 
-/// Fast mode: fully decompress sharedStrings.xml then byte-scan.
-/// Trades ~2-4GB extra peak memory for ~1.5x faster init().
+/// Fast mode: stream shared strings in chunks and parse sheet batches concurrently.
 pub fn df_iter_fast(
     batch_size: Option<usize>,
     path: impl AsRef<Path>,
@@ -3554,6 +3583,54 @@ mod skip_header_interaction_tests {
 mod zero_copy_tests {
     use super::*;
     use polars_buffer::Buffer;
+
+    #[test]
+    fn dense_appends_preserve_sparse_rows_and_type_changes() -> anyhow::Result<()> {
+        let mut cols = TypedCols::new(&Dimensions::default(), 8);
+        cols.headers = vec!["number".into(), "label".into()];
+        cols.strings = Some(Arc::new(SharedStrings {
+            buffer: Buffer::from_vec(b"long shared string".to_vec()),
+            offsets: vec![(0, 18)],
+        }));
+        for (i, x) in [
+            (0, Data::Int(1)),
+            (1, Data::Int(2)),
+            (3, Data::Float(3.5)),
+            (4, Data::Float(4.5)),
+        ] {
+            cols.push_cell(Cell::new((i, 0), x), i as usize)?;
+        }
+        for (i, x) in [
+            (0, Data::String("one".into())),
+            (1, Data::String("two".into())),
+            (2, Data::SharedStringRef(0)),
+            (4, Data::String("last".into())),
+        ] {
+            cols.push_cell(Cell::new((i, 1), x), i as usize)?;
+        }
+        let df = cols.into_dataframe()?;
+        assert_eq!(
+            {
+                let col = df.column("number")?.f64()?;
+                (0..df.height()).map(|i| col.get(i)).collect::<Vec<_>>()
+            },
+            [Some(1.), Some(2.), None, Some(3.5), Some(4.5)]
+        );
+        assert_eq!(
+            {
+                let col = df.column("label")?.str()?;
+                (0..df.height()).map(|i| col.get(i)).collect::<Vec<_>>()
+            },
+            [
+                Some("one"),
+                Some("two"),
+                Some("long shared string"),
+                None,
+                Some("last")
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_push_shared_string_ref_zero_copy() {

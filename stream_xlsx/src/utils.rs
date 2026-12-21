@@ -5,6 +5,19 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use std::collections::{HashMap, HashSet};
 
+// ZIP readers commonly return a few dozen KiB per call. Coalesce short
+// reads before handing work to another thread. Keep reading until EOF to
+// let the ZIP reader verify its checksum.
+pub(crate) fn read_zip_chunk(
+    reader: &mut impl std::io::Read,
+    size: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut chunk = Vec::with_capacity(size);
+    reader.take(size as u64).read_to_end(&mut chunk)?;
+    Ok(chunk)
+}
+
 #[derive(Debug)]
 pub struct OrderdSheets {
     order: Vec<(String, String)>,
@@ -244,6 +257,29 @@ pub fn parse_raw_value(text: &str, t_attr: Option<&str>) -> Result<Data> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_chunks_coalesce_short_reads_and_propagate_errors() -> Result<()> {
+        use std::io::{self, Read};
+        struct Short(u8);
+        impl Read for Short {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                if b.is_empty() {
+                    return Ok(0);
+                }
+                if self.0 == 4 {
+                    return Err(io::Error::other("ZIP checksum error"));
+                }
+                b[0] = self.0;
+                self.0 += 1;
+                Ok(1)
+            }
+        }
+        let mut src = Short(0);
+        assert_eq!(read_zip_chunk(&mut src, 3)?, [0, 1, 2]);
+        assert!(read_zip_chunk(&mut src, 3).is_err());
+        Ok(())
+    }
 
     #[test]
     fn mixed_xml_references() -> Result<()> {

@@ -2987,6 +2987,7 @@ dependencies = [
  "crossbeam-channel",
  "fast-float",
  "flate2",
+ "memchr",
  "polars",
  "polars-arrow",
  "polars-buffer",

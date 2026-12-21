@@ -802,8 +802,7 @@ fn xml_references_in_headers_and_values() -> anyhow::Result<()> {
         ),
         &[],
     );
-    // A long plain entry forces the in-place fast scan to overwrite XML
-    // before it encounters the rich entry and falls back.
+    // A plain entry precedes the rich entry that triggers XML fallback.
     let strings = r#"<sst><si><t>first plain shared string long enough to overwrite tags</t></si>
         <si><r><t>货&#x53F7;</t></r><r><t>ID &amp; <![CDATA[&lt;]]></t></r></si></sst>"#;
     let fixture = XlsxFixture::with_strings(&[("A&amp;B", &sheet)], Some(strings))?;
@@ -868,5 +867,50 @@ fn invalid_xml_references_reach_both_readers() -> anyhow::Result<()> {
     )?;
     assert!(fixture.open()?.init().is_err());
     assert!(XlsxWorkbook::open_fast(&fixture.0)?.init().is_err());
+    Ok(())
+}
+
+#[test]
+fn fast_batches_keep_cell_order_across_read_boundaries() -> anyhow::Result<()> {
+    use stream_xlsx::{FastConfig, sheet_fast::SheetFastReader, xlsx_stream_lm::XlsxStreamReader};
+    let mut rows = String::new();
+    for i in 1..=32 {
+        rows.push_str(&row(i,&format!(r#"<c r="A{i}"><v>{i}</v></c><c r="B{i}"/><c r="C{i}" t="inlineStr"><is><t>A&amp;<![CDATA[</c><c r="D1">]]>&#x5355;</t></is></c>"#)));
+    }
+    let sheet = worksheet("A1:C32", &rows, &[]);
+    let fixture = XlsxFixture::new(&[("Sheet1", &sheet)])?;
+    for (temp_size, chunk_size, parallelism, queue_cap_mul) in
+        [(1, 1, 1, 0), (17, 3, 4, 1), (127, 2, 4, 0), (8192, 5, 4, 1)]
+    {
+        let cfg = FastConfig {
+            temp_size,
+            chunk_size,
+            parallelism,
+            queue_cap_mul,
+            ..Default::default()
+        };
+        let mut fast = SheetFastReader::new(&fixture.0, None, None, Some(&cfg))?;
+        let mut stream = XlsxStreamReader::new(&fixture.0, None, None)?;
+        for _ in 0..96 {
+            let a = fast.next_cell()?.unwrap();
+            let b = stream.next_cell()?.unwrap();
+            assert_eq!(a.get_position(), b.get_position());
+            assert_eq!(a.get_value(), b.get_value());
+        }
+        assert!(fast.next_cell()?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_batches_report_truncation_after_complete_cells() -> anyhow::Result<()> {
+    use stream_xlsx::sheet_fast::SheetFastReader;
+    let fixture = XlsxFixture::new(&[(
+        "Sheet1",
+        r#"<worksheet><sheetData><row r="1"><c r="A1"><v>7</v></c><c r="B1"><v>8"#,
+    )])?;
+    let mut fast = SheetFastReader::new(&fixture.0, None, None, None)?;
+    assert_eq!(fast.next_cell()?.unwrap().get_position(), (0, 0));
+    assert!(fast.next_cell().is_err());
     Ok(())
 }

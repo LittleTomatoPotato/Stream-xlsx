@@ -57,12 +57,14 @@ impl Default for FastConfig {
 // SheetFastReader: 对外 API
 // ------------------------------------------------------------------
 
+type ParsedCell = Result<Cell<Data>>;
+
 pub struct SheetFastReader {
-    result_rx: crossbeam_channel::Receiver<Vec<(usize, Cell<Data>)>>,
+    result_rx: crossbeam_channel::Receiver<Vec<(usize, ParsedCell)>>,
     next_expected: usize,
     total_cells: usize,
-    buffer: HashMap<usize, Cell<Data>>,
-    pending: Vec<(usize, Cell<Data>)>,
+    buffer: HashMap<usize, ParsedCell>,
+    pending: Vec<(usize, ParsedCell)>,
     pending_idx: usize,
     _handles: Vec<std::thread::JoinHandle<()>>,
     strings: Arc<SharedStrings>,
@@ -222,23 +224,10 @@ impl SheetFastReader {
                             break;
                         }
 
-                        let mut found_close = false;
-                        while j + 3 < accumulate.len() {
-                            if accumulate[j] == b'<'
-                                && accumulate[j + 1] == b'/'
-                                && accumulate[j + 2] == b'c'
-                                && accumulate[j + 3] == b'>'
-                            {
-                                j += 4;
-                                found_close = true;
-                                break;
-                            }
-                            j += 1;
-                        }
-
-                        if !found_close {
+                        let Some(end) = cell_end(&accumulate[j..]) else {
                             break;
-                        }
+                        };
+                        j += end;
 
                         if c_start > 0 {
                             let _garbage = accumulate.split_to(c_start);
@@ -311,23 +300,10 @@ impl SheetFastReader {
                         break;
                     }
 
-                    let mut found_close = false;
-                    while j + 3 < accumulate.len() {
-                        if accumulate[j] == b'<'
-                            && accumulate[j + 1] == b'/'
-                            && accumulate[j + 2] == b'c'
-                            && accumulate[j + 3] == b'>'
-                        {
-                            j += 4;
-                            found_close = true;
-                            break;
-                        }
-                        j += 1;
-                    }
-
-                    if !found_close {
+                    let Some(end) = cell_end(&accumulate[j..]) else {
                         break;
-                    }
+                    };
+                    j += end;
 
                     if c_start > 0 {
                         let _garbage = accumulate.split_to(c_start);
@@ -361,8 +337,7 @@ impl SheetFastReader {
                 while let Ok(chunk) = task_rx2.recv() {
                     let mut batch = Vec::with_capacity(chunk.len());
                     for (seq, raw) in chunk {
-                        let cell = parse_cell_fragment(&raw, seq, preserve_numeric_lexemes)
-                            .unwrap_or_else(|_| Cell::new((0, 0), Data::Empty));
+                        let cell = parse_cell_fragment(&raw, seq, preserve_numeric_lexemes);
                         batch.push((seq, cell));
                     }
                     if result_tx2.send(batch).is_err() {
@@ -411,11 +386,11 @@ impl SheetFastReader {
             if seq == self.next_expected {
                 let cell = std::mem::replace(
                     &mut self.pending[self.pending_idx].1,
-                    Cell::new((0, 0), Data::Empty),
+                    Ok(Cell::new((0, 0), Data::Empty)),
                 );
                 self.pending_idx += 1;
                 self.next_expected += 1;
-                return Ok(Some(cell));
+                return cell.map(Some);
             }
             self.pending.clear();
             self.pending_idx = 0;
@@ -424,7 +399,7 @@ impl SheetFastReader {
         // 2) 检查排序缓冲
         if let Some(cell) = self.buffer.remove(&self.next_expected) {
             self.next_expected += 1;
-            return Ok(Some(cell));
+            return cell.map(Some);
         }
 
         // 3) 从结果管道 recv batch
@@ -433,25 +408,25 @@ impl SheetFastReader {
                 continue;
             }
             if batch[0].0 == self.next_expected {
-                let cell = std::mem::replace(&mut batch[0].1, Cell::new((0, 0), Data::Empty));
+                let cell = std::mem::replace(&mut batch[0].1, Ok(Cell::new((0, 0), Data::Empty)));
                 self.pending = batch;
                 self.pending_idx = 1;
                 self.next_expected += 1;
-                return Ok(Some(cell));
+                return cell.map(Some);
             }
             for (seq, cell) in batch {
                 self.buffer.insert(seq, cell);
             }
             if let Some(cell) = self.buffer.remove(&self.next_expected) {
                 self.next_expected += 1;
-                return Ok(Some(cell));
+                return cell.map(Some);
             }
         }
 
         // 4) 管道已关闭，最后检查缓冲
         if let Some(cell) = self.buffer.remove(&self.next_expected) {
             self.next_expected += 1;
-            return Ok(Some(cell));
+            return cell.map(Some);
         }
 
         Ok(None)
@@ -486,6 +461,24 @@ fn parse_dimensions(xml: &[u8]) -> Result<Dimensions> {
 // Cell fragment parser — zero-copy, no heap allocation in hot path
 // ------------------------------------------------------------------
 
+// CDATA may contain literal closing tags, even across input chunks.
+fn cell_end(data: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(offset) = data[i..].iter().position(|&b| b == b'<') {
+        i += offset;
+        if data[i..].starts_with(b"</c>") {
+            return Some(i + 4);
+        }
+        if data[i..].starts_with(b"<![CDATA[") {
+            i += 9;
+            i += find_subsequence(&data[i..], b"]]>")? + 3;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn parse_cell_fragment(
     raw: &[u8],
     _idx: usize,
@@ -498,7 +491,35 @@ fn parse_cell_fragment(
         return Ok(Cell::new(pos, Data::Empty));
     }
 
-    if let Some(val) = extract_v_value(raw) {
+    // Keep the byte-only path for ordinary numeric cells. For complex
+    // values, let the same XML reader as streaming mode join all events.
+    let decoded;
+    let val = if t_attr == Some(b"inlineStr")
+        || raw.contains(&b'&')
+        || raw.contains(&b'!')
+        || find_subsequence(raw, b"<is>").is_some()
+    {
+        let mut xml = quick_xml::Reader::from_reader(raw);
+        loop {
+            use quick_xml::events::Event;
+            match xml.read_event()? {
+                Event::Start(e) if e.local_name().as_ref() == b"is" => {
+                    let text =
+                        crate::utils::read_inline_str(&mut xml, &mut Vec::new(), &mut Vec::new())?;
+                    return Ok(Cell::new(pos, Data::String(PlSmallStr::from_string(text))));
+                }
+                Event::Start(e) if e.local_name().as_ref() == b"v" => {
+                    decoded = crate::utils::read_text_content(&mut xml, &mut Vec::new(), b"v")?;
+                    break Some(decoded.as_bytes());
+                }
+                Event::Eof => break None,
+                _ => {}
+            }
+        }
+    } else {
+        extract_v_value(raw)
+    };
+    if let Some(val) = val {
         let mut raw_numeric_lexeme = None;
         let data = match t_attr {
             Some(b"s") => {
@@ -552,11 +573,6 @@ fn parse_cell_fragment(
         return Ok(Cell::with_raw_numeric_lexeme(pos, data, raw_numeric_lexeme));
     }
 
-    if let Some(text) = extract_inline_text(raw) {
-        let s = unsafe { std::str::from_utf8_unchecked(text) };
-        return Ok(Cell::new(pos, Data::String(PlSmallStr::from_str(s))));
-    }
-
     Ok(Cell::new(pos, Data::Empty))
 }
 
@@ -601,13 +617,6 @@ fn extract_v_value(raw: &[u8]) -> Option<&[u8]> {
     let content_start = v_open + 3;
     let v_close = find_subsequence(&raw[content_start..], b"</v>")?;
     Some(&raw[content_start..content_start + v_close])
-}
-
-fn extract_inline_text(raw: &[u8]) -> Option<&[u8]> {
-    let t_open = find_subsequence(raw, b"<t>")?;
-    let content_start = t_open + 3;
-    let t_close = find_subsequence(&raw[content_start..], b"</t>")?;
-    Some(&raw[content_start..content_start + t_close])
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {

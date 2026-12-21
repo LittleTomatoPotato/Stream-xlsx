@@ -154,14 +154,40 @@ pub fn read_text_content<R: std::io::BufRead>(
     end_tag: &[u8],
 ) -> Result<String> {
     let mut text = String::new();
+    append_text_content(xml, scratch_buf, end_tag, &mut text)?;
+    Ok(text)
+}
+
+// quick-xml emits references separately. Decode only those events, never the
+// assembled string (CDATA and &amp;#65; must stay literal).
+pub(crate) fn append_text_content<R: std::io::BufRead>(
+    xml: &mut Reader<R>,
+    scratch_buf: &mut Vec<u8>,
+    end_tag: &[u8],
+    text: &mut String,
+) -> Result<()> {
     loop {
         scratch_buf.clear();
         match xml.read_event_into(scratch_buf) {
-            Ok(Event::Text(t)) => {
-                text.push_str(&t.xml10_content().unwrap_or_default());
-            }
-            Ok(Event::CData(t)) => {
-                text.push_str(&String::from_utf8_lossy(t.as_ref()));
+            Ok(Event::Text(t)) => text.push_str(&t.xml10_content()?),
+            Ok(Event::CData(t)) => text.push_str(&t.xml10_content()?),
+            Ok(Event::GeneralRef(r)) => {
+                if let Some(c) = r.resolve_char_ref()? {
+                    if matches!(c, '\0'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
+                    {
+                        return Err(anyhow!(
+                            "Invalid XML character reference U+{:04X}",
+                            c as u32
+                        ));
+                    }
+                    text.push(c);
+                } else {
+                    let name = r.decode()?;
+                    text.push_str(
+                        quick_xml::escape::resolve_xml_entity(&name)
+                            .ok_or_else(|| anyhow!("Unknown XML entity &{name};"))?,
+                    );
+                }
             }
             Ok(Event::End(e)) if e.local_name().as_ref() == end_tag => break,
             Ok(Event::Eof) => return Err(anyhow!("Unexpected EOF in text content")),
@@ -169,7 +195,7 @@ pub fn read_text_content<R: std::io::BufRead>(
             _ => {}
         }
     }
-    Ok(text)
+    Ok(())
 }
 
 pub fn read_inline_str<R: std::io::BufRead>(
@@ -182,7 +208,7 @@ pub fn read_inline_str<R: std::io::BufRead>(
         cell_buf.clear();
         match xml.read_event_into(cell_buf) {
             Ok(Event::Start(e)) if e.local_name().as_ref() == b"t" => {
-                text.push_str(&read_text_content(xml, scratch_buf, b"t")?);
+                append_text_content(xml, scratch_buf, b"t", &mut text)?;
             }
             Ok(Event::End(e)) if e.local_name().as_ref() == b"is" => break,
             Ok(Event::Eof) => return Err(anyhow!("Unexpected EOF in <is>")),
@@ -212,5 +238,23 @@ pub fn parse_raw_value(text: &str, t_attr: Option<&str>) -> Result<Data> {
                 Err(_) => Ok(Data::String(PlSmallStr::from_str(text))),
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_xml_references() -> Result<()> {
+        let mut xml = Reader::from_str(
+            "<t>&#35746;&#x5355;ID &amp; &lt;&gt;&apos;&quot;&#x1F600; &amp;#65;<![CDATA[&amp;]]></t>",
+        );
+        xml.read_event()?;
+        assert_eq!(
+            read_text_content(&mut xml, &mut vec![], b"t")?,
+            "订单ID & <>'\"😀 &#65;&amp;"
+        );
+        Ok(())
     }
 }

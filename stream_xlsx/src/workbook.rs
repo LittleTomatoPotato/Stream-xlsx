@@ -261,7 +261,9 @@ impl XlsxWorkbook {
                         let attr = attr?;
                         match attr.key.local_name().as_ref() {
                             b"name" => {
-                                name = reader.decoder().decode(&attr.value)?.into_owned();
+                                name = attr
+                                    .decode_and_unescape_value(reader.decoder())?
+                                    .into_owned();
                             }
                             b"id" => {
                                 id = String::from_utf8_lossy(&attr.value).into_owned();
@@ -310,65 +312,15 @@ impl XlsxWorkbook {
             file.read_to_end(&mut xml)?;
             match Self::parse_shared_strings_fast(xml) {
                 Ok(result) => return Ok(result),
-                Err((xml, _e)) => {
-                    // Fallback for rich text / CDATA / entities
-                    Self::parse_shared_strings_xml(std::io::Cursor::new(xml))
+                Err(_) => {
+                    // The in-place scan may already have overwritten earlier XML.
+                    drop(file);
+                    Self::read_shared_strings(archive, false)
                 }
             }
         } else {
             // Low-memory mode: stream via quick-xml (default).
-            let mut buffer = Vec::with_capacity(64 * 1024);
-            let mut offsets = Vec::new();
-            let mut reader = Reader::from_reader(BufReader::with_capacity(256 * 1024, file));
-            let mut buf = Vec::new();
-            let mut in_si = false;
-            let mut current_text = String::new();
-
-            loop {
-                buf.clear();
-                match reader.read_event_into(&mut buf) {
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == b"si" => {
-                        in_si = true;
-                        current_text.clear();
-                    }
-                    Ok(Event::End(e)) if e.local_name().as_ref() == b"si" => {
-                        in_si = false;
-                        let start = buffer.len() as u32;
-                        let bytes = current_text.as_bytes();
-                        buffer.extend_from_slice(bytes);
-                        offsets.push((start, bytes.len() as u32));
-                        current_text.clear();
-                    }
-                    Ok(Event::Start(e)) if e.local_name().as_ref() == b"t" && in_si => {
-                        let mut text_buf = Vec::new();
-                        loop {
-                            text_buf.clear();
-                            match reader.read_event_into(&mut text_buf) {
-                                Ok(Event::Text(t)) => {
-                                    current_text.push_str(&t.xml10_content().unwrap_or_default());
-                                }
-                                Ok(Event::CData(t)) => {
-                                    current_text.push_str(&String::from_utf8_lossy(t.as_ref()));
-                                }
-                                Ok(Event::End(e)) if e.local_name().as_ref() == b"t" => break,
-                                Ok(Event::Eof) => {
-                                    return Err(anyhow!("Unexpected EOF in shared string"));
-                                }
-                                Err(e) => return Err(anyhow!("XML error in shared string: {}", e)),
-                                _ => {}
-                            }
-                        }
-                    }
-                    Ok(Event::End(e)) if e.local_name().as_ref() == b"sst" => break,
-                    Ok(Event::Eof) => break,
-                    Err(e) => return Err(anyhow!("XML error in shared strings: {}", e)),
-                    _ => {}
-                }
-            }
-            Ok(SharedStrings {
-                buffer: Buffer::from_vec(buffer),
-                offsets,
-            })
+            Self::parse_shared_strings_xml(file)
         }
     }
 
@@ -564,24 +516,12 @@ impl XlsxWorkbook {
                     current_text.clear();
                 }
                 Ok(Event::Start(e)) if e.local_name().as_ref() == b"t" && in_si => {
-                    let mut text_buf = Vec::new();
-                    loop {
-                        text_buf.clear();
-                        match reader.read_event_into(&mut text_buf) {
-                            Ok(Event::Text(t)) => {
-                                current_text.push_str(&t.xml10_content().unwrap_or_default());
-                            }
-                            Ok(Event::CData(t)) => {
-                                current_text.push_str(&String::from_utf8_lossy(t.as_ref()));
-                            }
-                            Ok(Event::End(e)) if e.local_name().as_ref() == b"t" => break,
-                            Ok(Event::Eof) => {
-                                return Err(anyhow!("Unexpected EOF in shared string"));
-                            }
-                            Err(e) => return Err(anyhow!("XML error in shared string: {}", e)),
-                            _ => {}
-                        }
-                    }
+                    crate::utils::append_text_content(
+                        &mut reader,
+                        &mut buf,
+                        b"t",
+                        &mut current_text,
+                    )?;
                 }
                 Ok(Event::End(e)) if e.local_name().as_ref() == b"sst" => break,
                 Ok(Event::Eof) => break,

@@ -190,6 +190,7 @@ pub struct XlsxStreamReader {
     dimensions: Dimensions,
     in_sheet_data: bool,
     scratch_buf: Vec<u8>,
+    value_text: String,
     preserve_numeric_lexemes: bool,
     header_merge_rows: Option<(u32, u32)>,
     header_merges: Vec<crate::header::HeaderMergeRange>,
@@ -289,6 +290,8 @@ impl XlsxStreamReader {
             }
         };
 
+        // Preserve whitespace around references and between rich text runs.
+        xml.config_mut().trim_text(false);
         let scratch_buf: Vec<u8> = Vec::new();
 
         Ok(Self {
@@ -315,6 +318,7 @@ impl XlsxStreamReader {
             dimensions,
             in_sheet_data,
             scratch_buf,
+            value_text: String::new(),
             preserve_numeric_lexemes: false,
             header_merge_rows: None,
             header_merges: Vec::new(),
@@ -478,7 +482,9 @@ impl XlsxStreamReader {
                 {
                     return Err(anyhow!("worksheet 后存在额外 XML 内容"));
                 }
-                Event::Text(text) if self.worksheet_closed && !text.is_empty() => {
+                Event::Text(text)
+                    if self.worksheet_closed && !text.as_ref().trim_ascii().is_empty() =>
+                {
                     return Err(anyhow!("worksheet 后存在非空 XML 文本"));
                 }
                 Event::Start(_) => self.tail_depth += 1,
@@ -532,62 +538,33 @@ impl XlsxStreamReader {
             self.cell_buf.clear();
             match self.xml.read_event_into(&mut self.cell_buf) {
                 Ok(Event::Start(e)) if e.local_name().as_ref() == b"v" => {
-                    if matches!(t_attr, Some("s")) {
-                        // Fast path: avoid the intermediate Data::String(idx_text) alloc.
-                        // Read <v>idx</v>, parse idx, look up shared string directly.
-                        value = self.read_shared_string_value()?;
+                    self.value_text.clear();
+                    crate::utils::append_text_content(
+                        &mut self.xml,
+                        &mut self.scratch_buf,
+                        b"v",
+                        &mut self.value_text,
+                    )?;
+                    let text = if t_attr == Some("str") {
+                        self.value_text.as_str()
                     } else {
-                        // 直接读取 <v> 内容，避免 read_text_content 的函数调用
-                        // 和 xml10_content() 的临时 String 分配
-                        self.scratch_buf.clear();
-                        match self.xml.read_event_into(&mut self.scratch_buf) {
-                            Ok(Event::Text(t)) => {
-                                let text = std::str::from_utf8(t.as_ref()).unwrap_or_default();
-                                value = parse_raw_value(text, t_attr)?;
-                                if self.preserve_numeric_lexemes
-                                    && matches!(value, Data::Int(_) | Data::Float(_))
-                                {
-                                    raw_numeric_lexeme = Some(text.into());
-                                }
-                                // consume </v>
-                                self.scratch_buf.clear();
-                                match self.xml.read_event_into(&mut self.scratch_buf) {
-                                    Ok(Event::End(e)) if e.local_name().as_ref() == b"v" => {}
-                                    Err(e) => {
-                                        return Err(
-                                            anyhow::Error::new(e).context("XML error in <v>")
-                                        );
-                                    }
-                                    _ => return Err(anyhow!("Expected </v>")),
-                                }
-                            }
-                            Ok(Event::CData(t)) => {
-                                let text = std::str::from_utf8(t.as_ref()).unwrap_or_default();
-                                value = parse_raw_value(text, t_attr)?;
-                                if self.preserve_numeric_lexemes
-                                    && matches!(value, Data::Int(_) | Data::Float(_))
-                                {
-                                    raw_numeric_lexeme = Some(text.into());
-                                }
-                                self.scratch_buf.clear();
-                                match self.xml.read_event_into(&mut self.scratch_buf) {
-                                    Ok(Event::End(e)) if e.local_name().as_ref() == b"v" => {}
-                                    Err(e) => {
-                                        return Err(
-                                            anyhow::Error::new(e).context("XML error in <v>")
-                                        );
-                                    }
-                                    _ => return Err(anyhow!("Expected </v>")),
-                                }
-                            }
-                            Ok(Event::End(e)) if e.local_name().as_ref() == b"v" => {
-                                value = Data::Empty;
-                            }
-                            Err(e) => {
-                                return Err(anyhow::Error::new(e).context("XML error in <v>"));
-                            }
-                            _ => return Err(anyhow!("Unexpected content in <v>")),
-                        }
+                        self.value_text.trim_ascii()
+                    };
+                    value = if text.is_empty() {
+                        Data::Empty
+                    } else if t_attr == Some("s") {
+                        text.parse::<usize>()
+                            .ok()
+                            .filter(|i| *i < self.strings_count)
+                            .map(Data::SharedStringRef)
+                            .unwrap_or(Data::Empty)
+                    } else {
+                        parse_raw_value(text, t_attr)?
+                    };
+                    if self.preserve_numeric_lexemes
+                        && matches!(value, Data::Int(_) | Data::Float(_))
+                    {
+                        raw_numeric_lexeme = Some(text.into());
                     }
                 }
                 Ok(Event::Start(e)) if e.local_name().as_ref() == b"is" => {
@@ -623,39 +600,6 @@ impl XlsxStreamReader {
             raw_numeric_lexeme = None;
         }
         Ok((value, raw_numeric_lexeme))
-    }
-
-    /// 直接从 `<v>idx</v>` 解析 shared string 索引,返回 `Data::SharedStringRef`。
-    fn read_shared_string_value(&mut self) -> Result<Data> {
-        loop {
-            self.scratch_buf.clear();
-            match self.xml.read_event_into(&mut self.scratch_buf) {
-                Ok(Event::Text(t)) => {
-                    // shared string index 是纯 ASCII 数字，直接转 &str 即可，
-                    // 避免 xml10_content() 内部的 normalize_xml10_eols() memchr 扫描
-                    let text = std::str::from_utf8(t.as_ref()).unwrap_or("");
-                    if let Ok(idx) = text.parse::<usize>() {
-                        if idx < self.strings_count {
-                            return Ok(Data::SharedStringRef(idx));
-                        }
-                    }
-                }
-                Ok(Event::CData(t)) => {
-                    if let Ok(idx) = std::str::from_utf8(t.as_ref())
-                        .unwrap_or("")
-                        .parse::<usize>()
-                    {
-                        if idx < self.strings_count {
-                            return Ok(Data::SharedStringRef(idx));
-                        }
-                    }
-                }
-                Ok(Event::End(e)) if e.local_name().as_ref() == b"v" => return Ok(Data::Empty),
-                Ok(Event::Eof) => return Err(anyhow!("Unexpected EOF in <v>")),
-                Err(e) => return Err(anyhow::Error::new(e).context("XML error in <v>")),
-                _ => {}
-            }
-        }
     }
 }
 

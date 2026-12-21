@@ -24,6 +24,10 @@ struct XlsxFixture(PathBuf);
 
 impl XlsxFixture {
     fn new(sheets: &[(&str, &str)]) -> anyhow::Result<Self> {
+        Self::with_strings(sheets, None)
+    }
+
+    fn with_strings(sheets: &[(&str, &str)], strings: Option<&str>) -> anyhow::Result<Self> {
         let path = std::env::temp_dir().join(format!(
             "stream_xlsx_header_plan_{}_{}.xlsx",
             std::process::id(),
@@ -67,6 +71,14 @@ impl XlsxFixture {
                 &mut zip,
                 &format!("xl/worksheets/sheet{}.xml", index + 1),
                 xml.as_bytes(),
+                options,
+            )?;
+        }
+        if let Some(strings) = strings {
+            write_entry(
+                &mut zip,
+                "xl/sharedStrings.xml",
+                strings.as_bytes(),
                 options,
             )?;
         }
@@ -771,5 +783,90 @@ fn malformed_merge_references_error_and_valid_lowercase_a1_remains_supported() -
     for reference in [b"XFE1".as_slice(), b"A1048577", b"A0", b"A1garbage"] {
         assert!(parse_a1(reference).is_err(), "{reference:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn xml_references_in_headers_and_values() -> anyhow::Result<()> {
+    use stream_xlsx::{
+        excel_types::Data, sheet_fast::SheetFastReader, xlsx_stream_lm::XlsxStreamReader,
+    };
+    let sheet = worksheet(
+        "A1:C1",
+        &row(
+            1,
+            r#"
+        <c r="A1" t="inlineStr"><is><r><t>&#35746;&#x5355;</t></r><r><t>ID</t></r></is></c>
+        <c r="B1" t="s"><v>&#49;</v></c>
+        <c r="C1" t="str"><v>A &amp; B<![CDATA[</c>&amp;]]>&amp;lt;</v></c>"#,
+        ),
+        &[],
+    );
+    // A long plain entry forces the in-place fast scan to overwrite XML
+    // before it encounters the rich entry and falls back.
+    let strings = r#"<sst><si><t>first plain shared string long enough to overwrite tags</t></si>
+        <si><r><t>货&#x53F7;</t></r><r><t>ID &amp; <![CDATA[&lt;]]></t></r></si></sst>"#;
+    let fixture = XlsxFixture::with_strings(&[("A&amp;B", &sheet)], Some(strings))?;
+    let plan = plan_for(&fixture, "A&B", options(1))?;
+    let expected = ["订单ID", "货号ID & &lt;", "A & B</c>&amp;&lt;"];
+    assert_eq!(plan.columns().len(), 3);
+    for (column, label) in plan.columns().iter().zip(expected) {
+        assert_eq!(column.path, XlsxHeaderPath(vec![label.into()]));
+    }
+    let mut stream = XlsxStreamReader::new(&fixture.0, None, Some(0))?;
+    let mut fast = SheetFastReader::new(&fixture.0, None, Some(0), None)?;
+    for label in expected {
+        for (cell, strings) in [
+            (stream.next_cell()?.unwrap(), stream.strings()),
+            (fast.next_cell()?.unwrap(), fast.strings()),
+        ] {
+            let value: String = match cell.into_value() {
+                Data::SharedStringRef(i) => {
+                    let (start, len) = strings.offsets[i];
+                    std::str::from_utf8(&strings.buffer[start as usize..(start + len) as usize])?
+                        .to_owned()
+                }
+                other => other.into(),
+            };
+            assert_eq!(value, label);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_xml_references_reach_both_readers() -> anyhow::Result<()> {
+    use stream_xlsx::{sheet_fast::SheetFastReader, xlsx_stream_lm::XlsxStreamReader};
+    for bad in [
+        "&unknown;",
+        "&#xD800;",
+        "&#0;",
+        "&#1;",
+        "&#x110000;",
+        "&#xZZ;",
+        "&amp",
+    ] {
+        let sheet = worksheet("A1", &row(1, &inline("A1", &format!("before{bad}"))), &[]);
+        let fixture = XlsxFixture::new(&[("Sheet1", &sheet)])?;
+        assert!(
+            XlsxStreamReader::new(&fixture.0, None, Some(0))?
+                .next_cell()
+                .is_err(),
+            "{bad}"
+        );
+        assert!(
+            SheetFastReader::new(&fixture.0, None, Some(0), None)?
+                .next_cell()
+                .is_err(),
+            "{bad}"
+        );
+    }
+    let sheet = worksheet("A1", &row(1, r#"<c r="A1" t="s"><v>0</v></c>"#), &[]);
+    let fixture = XlsxFixture::with_strings(
+        &[("Sheet1", &sheet)],
+        Some("<sst><si><t>bad&unknown;</t></si></sst>"),
+    )?;
+    assert!(fixture.open()?.init().is_err());
+    assert!(XlsxWorkbook::open_fast(&fixture.0)?.init().is_err());
     Ok(())
 }

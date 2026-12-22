@@ -70,16 +70,20 @@ sxlsx completion
 
 #### fast 模式调优参数
 
-`--fast` 启用并发解析,以下参数可微调(都有合理默认值,通常无需修改):
+只传 `--fast` 即可自动调节解析线程。需要独立限制单个文件的资源时，可显式设置参数。
 
 ```bash
-sxlsx tf csv data.xlsx --fast \
-  --fast-parallelism 8 \     # worker 线程数
-  --fast-chunk-size 1000 \   # C 分支用于估算目标块大小
-  --fast-queue-cap 1 \       # 队列容量倍数(queue = threads × mul + 1)
-  --fast-temp-kb 1024 \      # 解压临时缓冲区(KB)
-  --fast-buf-kb 1024         # ZIP 读取 BufReader 大小(KB)
+sxlsx tf csv data.xlsx --fast
+sxlsx tf csv data.xlsx --fast --fast-parallelism 8 --fast-chunk-size 1000 --fast-queue-cap 1 --fast-temp-kb 1024 --fast-buf-kb 1024
 ```
+
+| 入口 | 自动调节 | 独立上限 |
+| --- | --- | --- |
+| Rust | Fast 接口的配置传 `None` | `Some(FastConfig { .. })`，包括 `Some(FastConfig::default())` |
+| CLI | `--fast`，不指定调优参数 | 指定任意 `--fast-*` 调优参数 |
+| Python | `fast=True`，省略 `fast_parallelism` 或传 `None` | `fast=True, fast_parallelism=N`，N 为正整数，最多取可用逻辑核数 |
+
+显式配置沿用原有规则。Rust 默认配置和 CLI 仅调整缓冲区等参数时，单文件解析线程上限为 `(cores / 2).clamp(1, 8)`。CLI 指定的线程数超过可用逻辑核数时沿用原来的减二策略。队列容量为 `parallelism × queue_cap_mul + 1`。批次行数、工作表选择和固定 Schema 不影响调度模式。
 
 ### Python
 
@@ -281,7 +285,7 @@ CLI 基准通过 `sxlsx test count` 测试,以 `psutil` 采样式记录 RSS;Pyth
 - **fast 模式加速比跨平台接近**:Mac 2.8–3.2x、Ubuntu 3.0–3.4x,差异在 0.2x 以内,说明并发切分 + worker 池的设计在两种 CPU 架构上都能稳定给出 ~3x
 - **Mac M5 在 default 模式下更快**(15.1s vs 19.5s,约 1.3x):M5 的内存子系统 + 单核 IPC 在 default 这种单线程路径上有优势
 - **Ubuntu i7-12700KF 内存占用全面低于 Mac M5**:fast 模式 1.6–2.5 GB vs 2.7–3.5 GB,default 模式 1.65–2.5 GB vs 2.0–2.9 GB,差距在 15–45%
-- **i7-12700KF 有 20 线程,fast 模式仍然只跑 8 个 worker**(`min(8, cores/2)=8`),所以**还没吃满所有核**;Mac M5 性能核 4–6 个,`min(8, cores/2)` 通常也是 4–6,worker 数本身和 M5 性能核更匹配,这也是为什么 fast 模式绝对时间两平台接近的原因之一
+- 上述历史数据使用旧版线程上限。当前调度规则见下文。
 
 ### Python 环境对比
 
@@ -346,9 +350,13 @@ TypedCols (按类型 zero-copy 存储)
 
 ### fast 模式的并发与顺序
 
-本实验分支采用 C 方案。解压线程发送 XML，分块线程在目标字节数附近寻找完整行尾。目标为 `min(chunk_size × 48, temp_size)` 字节，默认 48,000 字节，实际格数可超过 `chunk_size`。解析线程每定位一个单元格便立即解析，完成一块后按批次投递。消费者从本地批次逐格构建 DataFrame。
+解压线程发送 XML，分块线程在目标字节数附近寻找完整行尾。目标为 `min(chunk_size × 48, temp_size)` 字节，默认 48,000 字节，实际格数可超过 `chunk_size`。解析线程每定位一个单元格便立即解析，完成一块后按批次投递。消费者从本地批次逐格构建 DataFrame。
 
-遇到可能包含注释、CDATA 或处理指令的缓冲区，或积压过大的行，分块线程回退到按单元格扫描，仍按 `chunk_size` 限制每批格数。解析线程按队列积压情况启动，默认上限为可用核心数的一半，最少 1 个，最多 8 个。
+遇到可能包含注释、CDATA 或处理指令的缓冲区，或积压过大的行，分块线程回退到按单元格扫描，仍按 `chunk_size` 限制每批格数。
+
+自动模式下，设 `P` 为可用逻辑核数，`R` 为同进程中活跃的自动读取器数量。每个读取器的解析线程上限为 `min(10, P, ceil(2 × P / R))`。只有批次积压时才增开线程。上限降低时，多余线程在完成批次后退出，每个工作中的读取器至少保留一个解析线程。解压和分块线程另计。该上限不约束其他进程。
+
+自动模式的队列容量在打开时按当时上限加一确定，后续不随线程上限扩大。显式配置的读取器独立调度，不参与自动读取器计数。
 
 工作线程复用扫描时找到的开始标签长度。仅含单个普通 `<is><t>` 的内联字符串由 quick-xml 一次解码并校验字符。嵌套标记、富文本、CDATA、带属性的文本或原始回车换行仍走 XML 事件解析。
 

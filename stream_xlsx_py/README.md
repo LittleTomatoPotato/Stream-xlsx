@@ -20,7 +20,12 @@ for frame in reader:
     print(frame.shape)
 ```
 
-Enable concurrent parsing with fast mode:
+Use `fast=True` to enable parallel parsing. Omit `fast_parallelism` or pass
+`None` to adjust the worker limit as other automatic readers start or finish in
+the same process. A positive integer sets an independent per-reader ceiling,
+capped at the available logical CPU count. Workers start as batches accumulate.
+
+For example, to specify a ceiling of eight workers:
 
 ```python
 reader = sx.read_xlsx(

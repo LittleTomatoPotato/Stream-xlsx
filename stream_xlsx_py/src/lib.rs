@@ -121,7 +121,7 @@ impl XlsxReader {
 /// - sheet_idx: 工作表索引（可选，0-based）
 /// - has_header: 是否将第一行作为表头，默认 True
 /// - fast: 是否使用 fast 模式（并发解析），默认 False
-/// - fast_parallelism: fast 模式 worker 线程数（可选，默认自动）
+/// - fast_parallelism: Fast 解析线程上限，默认按同进程活跃读取器数量自动调整
 /// - schema: 固定 Polars Schema；传入后启用严格读取（可选）
 ///
 /// 用法:
@@ -158,20 +158,19 @@ fn read_xlsx(
     let sheet_name_ref = sheet_name.as_deref();
     let skip_rows_ref = skip_rows.as_deref();
 
-    let config = if fast {
-        let mut cfg = FastConfig::default();
-        if let Some(v) = fast_parallelism {
-            if v == 0 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "fast_parallelism 必须大于 0",
-                ));
-            }
-            let cores = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(8);
-            cfg.parallelism = v.min(cores.max(1));
+    let config = if let (true, Some(v)) = (fast, fast_parallelism) {
+        if v == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "fast_parallelism 必须大于 0",
+            ));
         }
-        Some(cfg)
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        Some(FastConfig {
+            parallelism: v.min(cores),
+            ..FastConfig::default()
+        })
     } else {
         None
     };

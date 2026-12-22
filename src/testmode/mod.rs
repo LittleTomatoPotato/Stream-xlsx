@@ -99,7 +99,7 @@ pub fn test_parttern(
             0.into(),
             true,
             None,
-            Some(crate::build_fast_config(args)),
+            crate::cli_fast_config(args),
         ) {
             Ok(a) => a,
             Err(e) => {

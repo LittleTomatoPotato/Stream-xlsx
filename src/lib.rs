@@ -9,6 +9,21 @@ use clap::{Parser, Subcommand};
 pub use stream_xlsx;
 use stream_xlsx::df_iter::df_iter;
 
+// Preserve the public explicit-config builder for existing callers. Both CLI
+// paths must pass None when only --fast is set, including after sheet changes.
+fn cli_fast_config(args: &Args) -> Option<stream_xlsx::FastConfig> {
+    [
+        args.fast_parallelism,
+        args.fast_chunk_size,
+        args.fast_queue_cap,
+        args.fast_temp_kb,
+        args.fast_buf_kb,
+    ]
+    .iter()
+    .any(Option::is_some)
+    .then(|| build_fast_config(args))
+}
+
 pub fn build_fast_config(args: &Args) -> stream_xlsx::FastConfig {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -61,14 +76,13 @@ pub struct Args {
         hide = true
     )]
     pub reader: Option<String>,
-    /// Fast mode: fully decompress sharedStrings.xml then byte-scan.
-    /// Trades ~2-4GB extra peak memory for ~1.5x faster init().
+    /// Use parallel Fast parsing. Any --fast-* tuning flag selects independent limits.
     #[arg(long, global = true)]
     pub fast: bool,
-    /// Fast mode: parsing worker threads
+    /// Fast mode: parser worker ceiling (automatic without tuning flags)
     #[arg(long, global = true, value_name = "N")]
     pub fast_parallelism: Option<usize>,
-    /// Fast mode: cells per chunk
+    /// Fast mode: target chunk size in estimated cells (48 bytes each)
     #[arg(long, global = true, value_name = "N")]
     pub fast_chunk_size: Option<usize>,
     /// Fast mode: queue capacity multiplier (queue = threads * mul + 1)
@@ -116,4 +130,34 @@ pub enum Pattern {
         #[arg(value_enum)]
         shell: Option<clap_complete::Shell>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_without_tuning_uses_automatic_limits() {
+        let args = Args::try_parse_from(["sxlsx", "test", "count", "--fast", "-B", "17"]).unwrap();
+        assert!(cli_fast_config(&args).is_none());
+        for (flag, value) in [
+            ("--fast-parallelism", "1"),
+            ("--fast-chunk-size", "42"),
+            ("--fast-queue-cap", "0"),
+            ("--fast-temp-kb", "4"),
+            ("--fast-buf-kb", "8"),
+        ] {
+            let args =
+                Args::try_parse_from(["sxlsx", "test", "count", "--fast", flag, value]).unwrap();
+            let cfg = cli_fast_config(&args).unwrap();
+            match flag {
+                "--fast-parallelism" => assert_eq!(cfg.parallelism, 1),
+                "--fast-chunk-size" => assert_eq!(cfg.chunk_size, 42),
+                "--fast-queue-cap" => assert_eq!(cfg.queue_cap(), 1),
+                "--fast-temp-kb" => assert_eq!(cfg.temp_size, 4096),
+                "--fast-buf-kb" => assert_eq!(cfg.buf_size, 8192),
+                _ => unreachable!(),
+            }
+        }
+    }
 }

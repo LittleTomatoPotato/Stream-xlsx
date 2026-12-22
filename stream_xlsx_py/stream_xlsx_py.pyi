@@ -51,7 +51,7 @@ def read_xlsx(
         has_header: 是否将第一行作为表头，默认 True。
         skip_rows: 需要跳过的 0-based 行索引列表（可选，不影响 header 解析）。
         fast: 是否使用 fast 并发解析模式（~3x 加速，多 ~30% 内存），默认 False。
-        fast_parallelism: fast 模式 worker 线程数（可选，默认自动；不会超过机器核心数）。
+        fast_parallelism: Fast 解析线程上限，None 表示自动调节。正整数指定独立上限，最多为可用逻辑核数。
         schema: 固定 Polars Schema。传入后严格校验表头和每个非空值的类型；
             表头顺序可变化，输出始终使用 schema 顺序。
 

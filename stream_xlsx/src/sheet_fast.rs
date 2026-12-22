@@ -67,7 +67,7 @@ fn retire_surplus(workers: &AtomicUsize, limit: usize) -> bool {
 pub struct FastConfig {
     /// 解析线程上限。根据等待解析的批次数启动线程，空闲时阻塞等待。
     pub parallelism: usize,
-    /// C 实验分支按每格 48 字节估算目标块大小，按完整行切分。回退路径仍按格数分批。
+    /// 按每格 48 字节估算目标块大小，按完整行切分。回退路径仍按格数分批。
     pub chunk_size: usize,
     /// 管道容量倍数：实际容量 = parallelism * mul + 1
     pub queue_cap_mul: usize,
@@ -84,7 +84,7 @@ impl FastConfig {
             .saturating_add(1)
     }
 
-    /// 运行时默认值：parallelism = min(8, cores / 2)
+    /// 显式配置的默认上限为 (cores / 2).clamp(1, 8)。传入 None 使用自动调节。
     pub fn with_defaults() -> Self {
         Self::for_cores(available_threads())
     }

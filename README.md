@@ -75,7 +75,7 @@ sxlsx completion
 ```bash
 sxlsx tf csv data.xlsx --fast \
   --fast-parallelism 8 \     # worker 线程数
-  --fast-chunk-size 1000 \   # 每 chunk cell 数
+  --fast-chunk-size 1000 \   # C 分支用于估算目标块大小
   --fast-queue-cap 1 \       # 队列容量倍数(queue = threads × mul + 1)
   --fast-temp-kb 1024 \      # 解压临时缓冲区(KB)
   --fast-buf-kb 1024         # ZIP 读取 BufReader 大小(KB)
@@ -346,7 +346,9 @@ TypedCols (按类型 zero-copy 存储)
 
 ### fast 模式的并发与顺序
 
-后台线程解压工作表，扫描线程切分单元格。每批默认最多 1,000 个单元格，同一批共享一块 `Bytes` 数据。解析线程按队列积压情况启动，默认上限为可用核心数的一半，最少 1 个，最多 8 个。
+本实验分支采用 C 方案。解压线程发送 XML，分块线程在目标字节数附近寻找完整行尾。目标为 `min(chunk_size × 48, temp_size)` 字节，默认 48,000 字节，实际格数可超过 `chunk_size`。解析线程每定位一个单元格便立即解析，完成一块后按批次投递。消费者从本地批次逐格构建 DataFrame。
+
+遇到可能包含注释、CDATA 或处理指令的缓冲区，或积压过大的行，分块线程回退到按单元格扫描，仍按 `chunk_size` 限制每批格数。解析线程按队列积压情况启动，默认上限为可用核心数的一半，最少 1 个，最多 8 个。
 
 短标签和属性用普通循环查找。扫描单元格结束位置时，先顺序检查最多 20 字节，未命中再用 `memchr2` 搜索后续数据。对已知长度的值，少于 16 字节时逐字节检查 XML 特殊字符，达到 16 字节时使用 `memchr2`。两个阈值来自 Apple Silicon 上的对照测试，按 UTF-8 字节数计算。共享字符串表沿用独立的扫描逻辑。
 

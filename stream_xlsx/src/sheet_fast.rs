@@ -16,7 +16,7 @@ use std::sync::Arc;
 pub struct FastConfig {
     /// 解析线程上限。根据等待解析的批次数启动线程，空闲时阻塞等待。
     pub parallelism: usize,
-    /// 每个 chunk 包含的 cell 数，批量处理以减少管道往返
+    /// C 实验分支按每格 48 字节估算目标块大小，按完整行切分。回退路径仍按格数分批。
     pub chunk_size: usize,
     /// 管道容量倍数：实际容量 = parallelism * mul + 1
     pub queue_cap_mul: usize,
@@ -62,9 +62,11 @@ type ParsedCell = Result<Cell<Data>>;
 
 type Batch = Vec<ParsedCell>;
 
+// None: scan and parse this block on the worker. Some: fallback scanner
+// has already found the cell boundaries (e.g. comments or CDATA).
 struct Task {
     data: Bytes,
-    cells: Vec<Range<usize>>,
+    cells: Option<Vec<Range<usize>>>,
     reply: Sender<Batch>,
 }
 
@@ -210,6 +212,9 @@ impl SheetFastReader {
                     }
                     dispatch(data, cells, &task_tx, &order_tx)
                 };
+                // Estimate a byte budget from the requested number of cells.
+                // A complete row can exceed this soft limit.
+                let target = chunk_size.saturating_mul(48).min(temp_size);
                 let mut buf = BytesMut::new();
                 for data in data_rx {
                     match data {
@@ -219,27 +224,47 @@ impl SheetFastReader {
                             return;
                         }
                     }
-                    let mut consumed = 0;
-                    let mut cells = Vec::with_capacity(chunk_size.min(buf.len() / 32));
-                    while let Some(range) = next_range(&buf, &mut consumed) {
-                        consumed = range.end;
-                        cells.push(range);
-                        if cells.len() == chunk_size {
-                            if !submit(buf.split_to(consumed).freeze(), cells) {
-                                return;
+                    // Special markup and oversized rows: retain the validated cell scanner.
+                    if memchr::memchr2(b'!', b'?', &buf).is_some()
+                        || buf.len() > temp_size.max(65536).saturating_mul(2)
+                    {
+                        let mut consumed = 0;
+                        let mut cells = Vec::new();
+                        while let Some(range) = next_range(&buf, &mut consumed) {
+                            consumed = range.end;
+                            cells.push(range);
+                            if cells.len() == chunk_size {
+                                if !submit(buf.split_to(consumed).freeze(), Some(cells)) {
+                                    return;
+                                }
+                                consumed = 0;
+                                cells = Vec::new();
                             }
-                            consumed = 0;
-                            cells = Vec::with_capacity(chunk_size);
+                        }
+                        if cells.is_empty() {
+                            buf.advance(consumed);
+                        } else if !submit(buf.split_to(consumed).freeze(), Some(cells)) {
+                            return;
+                        }
+                        continue;
+                    }
+
+                    // C: seek to the byte target and locate one safe row boundary.
+
+                    while buf.len() >= target {
+                        let Some(offset) =
+                            memmem::find(&buf[target.saturating_sub(6)..], b"</row>")
+                        else {
+                            break;
+                        };
+                        let end = target.saturating_sub(6) + offset + 6;
+                        if !submit(buf.split_to(end).freeze(), None) {
+                            return;
                         }
                     }
-                    if cells.is_empty() {
-                        buf.advance(consumed);
-                    } else if !submit(buf.split_to(consumed).freeze(), cells) {
-                        return;
-                    }
                 }
-                if buf.starts_with(b"<c") {
-                    let _ = order_tx.send(Err(anyhow!("Incomplete cell at end of worksheet")));
+                if !buf.is_empty() {
+                    submit(buf.freeze(), None);
                 }
             });
         }));
@@ -273,34 +298,54 @@ impl SheetFastReader {
 
     /// Consume the next cell in strict ascending index order.
     pub fn next_cell(&mut self) -> Result<Option<Cell<Data>>> {
-        if let Some(cell) = self.pending.next() {
-            return cell.map(Some);
-        }
-        let Ok(reply) = self.ordered.recv() else {
-            // A disconnected queue alone does not prove that the scanner
-            // and decompressor completed. Join only after draining replies;
-            // dropping a reader early must never block on a full queue.
-            for handle in self.handles.drain(..) {
-                handle
-                    .join()
-                    .map_err(|_| anyhow!("Worksheet background thread panicked"))?;
+        loop {
+            if let Some(cell) = self.pending.next() {
+                return cell.map(Some);
             }
-            return Ok(None);
-        };
-        self.pending = reply?
-            .recv()
-            .map_err(|_| anyhow!("Sheet parser stopped before completing a batch"))?
-            .into_iter();
-        self.pending.next().transpose()
+            let Ok(reply) = self.ordered.recv() else {
+                // A disconnected queue alone does not prove that the scanner
+                // and decompressor completed. Join only after draining replies;
+                // dropping a reader early must never block on a full queue.
+                for handle in self.handles.drain(..) {
+                    handle
+                        .join()
+                        .map_err(|_| anyhow!("Worksheet background thread panicked"))?;
+                }
+                return Ok(None);
+            };
+            self.pending = reply?
+                .recv()
+                .map_err(|_| anyhow!("Sheet parser stopped before completing a batch"))?
+                .into_iter();
+        }
     }
 }
 
 fn parse_tasks(tasks: Receiver<Task>, strings_count: usize, preserve_numeric_lexemes: bool) {
     for Task { data, cells, reply } in tasks {
-        let batch = cells
-            .into_iter()
-            .map(|range| parse_cell_fragment(&data[range], strings_count, preserve_numeric_lexemes))
-            .collect();
+        let batch = if let Some(cells) = cells {
+            cells
+                .into_iter()
+                .map(|range| {
+                    parse_cell_fragment(&data[range], strings_count, preserve_numeric_lexemes)
+                })
+                .collect()
+        } else {
+            let mut out = Vec::with_capacity(data.len() / 40);
+            let mut cursor = 0;
+            while let Some(range) = next_range(&data, &mut cursor) {
+                cursor = range.end;
+                out.push(parse_cell_fragment(
+                    &data[range],
+                    strings_count,
+                    preserve_numeric_lexemes,
+                ));
+            }
+            if data[cursor..].starts_with(b"<c") {
+                out.push(Err(anyhow!("Incomplete cell at end of worksheet")));
+            }
+            out
+        };
         if reply.send(batch).is_err() {
             break;
         }
@@ -311,7 +356,7 @@ fn parse_tasks(tasks: Receiver<Task>, strings_count: usize, preserve_numeric_lex
 // through the bounded queue, without hashing or copying individual cells.
 fn dispatch(
     data: Bytes,
-    cells: Vec<Range<usize>>,
+    cells: Option<Vec<Range<usize>>>,
     tasks: &Sender<Task>,
     order: &Sender<Result<Receiver<Batch>>>,
 ) -> bool {
@@ -551,7 +596,7 @@ mod tests {
         for id in 0..3 {
             assert!(dispatch(
                 Bytes::from(vec![id; 2]),
-                vec![0..1, 1..2],
+                Some(vec![0..1, 1..2]),
                 &tasks,
                 &order
             ));
@@ -565,6 +610,7 @@ mod tests {
         for task in jobs.into_iter().rev() {
             let batch = task
                 .cells
+                .unwrap()
                 .into_iter()
                 .map(|range| {
                     let index = u32::from(task.data[range.start]) * 2 + range.start as u32;

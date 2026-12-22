@@ -1201,3 +1201,90 @@ fn shared_strings_missing_end_tag_fail_even_after_a_complete_entry() -> anyhow::
     assert!(XlsxWorkbook::open_fast(&file.0)?.init().is_err());
     Ok(())
 }
+
+mod worker_scan {
+    use super::*;
+    use stream_xlsx::{FastConfig, sheet_fast::SheetFastReader, xlsx_stream_lm::XlsxStreamReader};
+    #[test]
+    fn boundary_cases() -> anyhow::Result<()> {
+        let mut body = String::new();
+        for i in 1..=450 {
+            let s = if i % 5 == 0 {
+                "p".repeat(1500)
+            } else {
+                "L".repeat(17)
+            };
+            body.push_str(&format!(r#"<row r="{i}"><c r="A{i}" t="inlineStr"><is><t>{s}</t></is></c><c r="E{i}"><v>{i}</v></c></row>"#));
+        }
+        body.push_str(r#"<row r="451"/><row r="452"></row><!-- </row><c r="D452"/> --><row r="453"><c r="D453" t="str"><v><![CDATA[</row></c><c r="B1">]]>&amp;d</v></c></row>"#);
+        body.push_str(r#"<row r="454">"#);
+        for j in 0..1600 {
+            let col = format!(
+                "{}{}{}",
+                (b'A' + (j / 676) as u8) as char,
+                (b'A' + (j / 26 % 26) as u8) as char,
+                (b'A' + (j % 26) as u8) as char
+            );
+            body.push_str(&format!(
+                r#"<c r="{col}454" t="inlineStr"><is><t>{j}{}</t></is></c>"#,
+                "Z".repeat(260)
+            ));
+        }
+        body.push_str(r#"</row><row r="455"><c r="A455"><v>999</v></c></row>"#);
+        let xml = worksheet("A1:XFD455", &body, &[]);
+        let file = XlsxFixture::new(&[("T", &xml)])?;
+        for (size, chunk) in [
+            (97, 7),
+            (2047, 32),
+            (65535, 1000),
+            (131072, 1000),
+            (251000, 1000),
+        ] {
+            let mut a = XlsxStreamReader::new(&file.0, None, None)?;
+            let cfg = FastConfig {
+                parallelism: 5,
+                chunk_size: chunk,
+                temp_size: size,
+                queue_cap_mul: 0,
+                ..Default::default()
+            };
+            let mut b = SheetFastReader::new(&file.0, None, None, Some(&cfg))?;
+            let mut n = 0;
+            while let Some(c) = a.next_cell()? {
+                let t = b.next_cell()?.unwrap();
+                assert_eq!(t.get_position(), c.get_position());
+                assert_eq!(t.get_value(), c.get_value());
+                n += 1;
+            }
+            assert_eq!(n, 2502);
+            assert!(b.next_cell()?.is_none());
+        }
+        Ok(())
+    }
+    #[test]
+    fn ordered_fault_with_slow_first_batch() -> anyhow::Result<()> {
+        let mut body = String::new();
+        for i in 1..=1100 {
+            let txt = if i == 950 {
+                "&bad;".to_owned()
+            } else if i == 1 {
+                "&amp;".repeat(20000)
+            } else {
+                "x".repeat(110)
+            };
+            body.push_str(&row(i, &inline(&format!("A{i}"), &txt)));
+        }
+        let xml = worksheet("A1:A1100", &body, &[]);
+        let file = XlsxFixture::new(&[("T", &xml)])?;
+        let mut r = SheetFastReader::new(&file.0, None, None, None)?;
+        for i in 0..949 {
+            assert_eq!(r.next_cell()?.unwrap().get_position(), (i, 0));
+        }
+        assert!(r.next_cell().unwrap_err().to_string().contains("A950"));
+        for i in 950..1100 {
+            assert_eq!(r.next_cell()?.unwrap().get_position(), (i, 0));
+        }
+        assert!(r.next_cell()?.is_none());
+        Ok(())
+    }
+}

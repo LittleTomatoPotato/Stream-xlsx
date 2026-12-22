@@ -72,7 +72,7 @@ pub struct SheetFastReader {
     ordered: Receiver<Result<Receiver<Batch>>>,
     pending: std::vec::IntoIter<ParsedCell>,
     total_cells: usize,
-    _handles: Vec<std::thread::JoinHandle<()>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
     strings: Arc<StringTable>,
     dimensions: Dimensions,
 }
@@ -185,6 +185,7 @@ impl SheetFastReader {
                 let _ = data_tx.send(Err(err));
             }
         }));
+        let strings_count = strings.len();
         let limit = config.parallelism;
         handles.push(std::thread::spawn(move || {
             std::thread::scope(move |scope| {
@@ -196,7 +197,7 @@ impl SheetFastReader {
                     {
                         let tasks = task_rx.clone();
                         let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
-                            parse_tasks(tasks, preserve_numeric_lexemes)
+                            parse_tasks(tasks, strings_count, preserve_numeric_lexemes)
                         });
                         match worker {
                             Ok(_) => workers += 1,
@@ -247,7 +248,7 @@ impl SheetFastReader {
             ordered,
             pending: Vec::new().into_iter(),
             total_cells: 0,
-            _handles: handles,
+            handles,
             strings,
             dimensions,
         })
@@ -276,6 +277,14 @@ impl SheetFastReader {
             return cell.map(Some);
         }
         let Ok(reply) = self.ordered.recv() else {
+            // A disconnected queue alone does not prove that the scanner
+            // and decompressor completed. Join only after draining replies;
+            // dropping a reader early must never block on a full queue.
+            for handle in self.handles.drain(..) {
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("Worksheet background thread panicked"))?;
+            }
             return Ok(None);
         };
         self.pending = reply?
@@ -286,11 +295,11 @@ impl SheetFastReader {
     }
 }
 
-fn parse_tasks(tasks: Receiver<Task>, preserve_numeric_lexemes: bool) {
+fn parse_tasks(tasks: Receiver<Task>, strings_count: usize, preserve_numeric_lexemes: bool) {
     for Task { data, cells, reply } in tasks {
         let batch = cells
             .into_iter()
-            .map(|range| parse_cell_fragment(&data[range], 0, preserve_numeric_lexemes))
+            .map(|range| parse_cell_fragment(&data[range], strings_count, preserve_numeric_lexemes))
             .collect();
         if reply.send(batch).is_err() {
             break;
@@ -317,6 +326,11 @@ fn next_range(buf: &[u8], cursor: &mut usize) -> Option<Range<usize>> {
         *cursor += offset;
         let start = *cursor;
         let tag = buf.get(start..start + 3)?;
+        if tag == b"<!-" || tag == b"<![" {
+            let end = if tag[2] == b'-' { b"-->" } else { b"]]>" };
+            *cursor += memmem::find(&buf[start..], end)? + 3;
+            continue;
+        }
         if tag[1] == b'c' && (tag[2].is_ascii_whitespace() || tag[2] == b'>') {
             let end = start + buf[start..].iter().position(|&b| b == b'>')? + 1;
             if buf[end - 2] == b'/' {
@@ -380,6 +394,9 @@ fn cell_end(data: &[u8]) -> Option<usize> {
         if i > 0 && data[i - 1..].starts_with(b"<![CDATA[") {
             i += 8;
             i += find_subsequence(&data[i..], b"]]>")? + 3;
+        } else if i > 0 && data[i - 1..].starts_with(b"<!--") {
+            i += 3;
+            i += find_subsequence(&data[i..], b"-->")? + 3;
         } else {
             i += 1;
         }
@@ -402,7 +419,7 @@ fn has_xml_marker(bytes: &[u8], other: u8) -> bool {
 
 fn parse_cell_fragment(
     raw: &[u8],
-    _idx: usize,
+    strings_count: usize,
     preserve_numeric_lexemes: bool,
 ) -> Result<Cell<Data>> {
     let (tag, body) = raw.split_at(
@@ -411,133 +428,77 @@ fn parse_cell_fragment(
             .ok_or_else(|| anyhow!("Unclosed cell tag"))?
             + 1,
     );
-    let pos = extract_r_attr(tag)?;
-    let t_attr = extract_t_attr(tag);
-
+    let pos = parse_a1(cell_attribute(tag, b'r')?.ok_or_else(|| anyhow!("Missing r attribute"))?)?;
     if raw.ends_with(b"/>") {
         return Ok(Cell::new(pos, Data::Empty));
     }
+    parse_body(body, tag, raw, pos, strings_count, preserve_numeric_lexemes)
+        .map_err(|err| err.context(format!("单元格 {}", cell_reference(pos.0, pos.1))))
+}
 
-    // Keep the byte-only path for ordinary numeric cells. For complex
-    // values, let the same XML reader as streaming mode join all events.
-    let decoded;
+fn parse_body(
+    body: &[u8],
+    tag: &[u8],
+    raw: &[u8],
+    pos: (u32, u32),
+    strings_count: usize,
+    preserve: bool,
+) -> Result<Cell<Data>> {
+    let kind = cell_attribute(tag, b't')?
+        .map(std::str::from_utf8)
+        .transpose()?;
+    // Only a literal, single value can bypass XML event handling.
     let simple = body
         .strip_prefix(b"<v>")
         .and_then(|v| v.strip_suffix(b"</v></c>"));
-    let val = if let Some(v) = simple.filter(|v| !has_xml_marker(v, b'<')) {
-        Some(v)
-    } else if t_attr == Some(b"inlineStr")
-        || has_xml_marker(raw, b'!')
-        || find_subsequence(raw, b"<is>").is_some()
+    let decoded;
+    let text = if let Some(v) =
+        simple.filter(|v| !has_xml_marker(v, b'<') && !(kind == Some("str") && v.contains(&b'\r')))
     {
+        std::str::from_utf8(v)?
+    } else {
         let mut xml = quick_xml::Reader::from_reader(raw);
         loop {
             use quick_xml::events::Event;
             match xml.read_event()? {
                 Event::Start(e) if e.local_name().as_ref() == b"is" => {
-                    let text =
-                        crate::utils::read_inline_str(&mut xml, &mut Vec::new(), &mut Vec::new())?;
+                    let text = read_inline_str(&mut xml, &mut Vec::new(), &mut Vec::new())?;
                     return Ok(Cell::new(pos, Data::String(PlSmallStr::from_string(text))));
                 }
                 Event::Start(e) if e.local_name().as_ref() == b"v" => {
-                    decoded = crate::utils::read_text_content(&mut xml, &mut Vec::new(), b"v")?;
-                    break Some(decoded.as_bytes());
+                    decoded = read_text_content(&mut xml, &mut Vec::new(), b"v")?;
+                    break decoded.as_str();
                 }
-                Event::Eof => break None,
+                Event::Eof => return Ok(Cell::new(pos, Data::Empty)),
                 _ => {}
             }
         }
-    } else {
-        extract_v_value(raw)
     };
-    if let Some(val) = val {
-        let mut raw_numeric_lexeme = None;
-        let data = match t_attr {
-            Some(b"s") => {
-                if let Ok(idx) = atoi_simd::parse::<usize, true, true>(val) {
-                    Data::SharedStringRef(idx)
-                } else {
-                    let s = unsafe { std::str::from_utf8_unchecked(val) };
-                    Data::String(PlSmallStr::from_str(s))
-                }
-            }
-            Some(b"b") => Data::Bool(val != b"0"),
-            Some(b"str") => {
-                let s = unsafe { std::str::from_utf8_unchecked(val) };
-                Data::String(PlSmallStr::from_str(s))
-            }
-            Some(b"d") => {
-                let s = unsafe { std::str::from_utf8_unchecked(val) };
-                Data::DateTimeIso(PlSmallStr::from_str(s))
-            }
-            Some(b"e") => {
-                let s = unsafe { std::str::from_utf8_unchecked(val) };
-                Data::Error(
-                    s.parse::<crate::excel_types::CellErrorType>()
-                        .unwrap_or(crate::excel_types::CellErrorType::Value),
-                )
-            }
-            _ => match atoi_simd::parse::<i64, true, true>(val) {
-                Ok(v) => {
-                    if preserve_numeric_lexemes && (t_attr.is_none() || t_attr == Some(b"n")) {
-                        raw_numeric_lexeme =
-                            Some(unsafe { std::str::from_utf8_unchecked(val) }.into());
-                    }
-                    Data::Int(v)
-                }
-                Err(_) => {
-                    let s = unsafe { std::str::from_utf8_unchecked(val) };
-                    match fast_float::parse::<f64, _>(s) {
-                        Ok(v) => {
-                            if preserve_numeric_lexemes
-                                && (t_attr.is_none() || t_attr == Some(b"n"))
-                            {
-                                raw_numeric_lexeme = Some(s.into());
-                            }
-                            Data::Float(v)
-                        }
-                        Err(_) => Data::String(PlSmallStr::from_str(s)),
-                    }
-                }
-            },
-        };
-        return Ok(Cell::with_raw_numeric_lexeme(pos, data, raw_numeric_lexeme));
-    }
-
-    Ok(Cell::new(pos, Data::Empty))
+    let (value, lexeme) = parse_cell_text(text, kind, strings_count, preserve)?;
+    Ok(Cell::with_raw_numeric_lexeme(pos, value, lexeme))
 }
 
-fn extract_r_attr(raw: &[u8]) -> Result<(u32, u32)> {
-    if let Some(start) = find_attribute(raw, b"r=\"") {
-        let start = start + 3;
-        if let Some(end) = raw[start..].iter().position(|&b| b == b'"') {
-            let a1 = &raw[start..start + end];
-            return parse_a1(a1);
-        }
-    }
-    Err(anyhow!("Missing r attribute"))
-}
-
-fn extract_t_attr(raw: &[u8]) -> Option<&[u8]> {
-    if let Some(start) = find_attribute(raw, b"t=\"") {
-        let start = start + 3;
-        if let Some(end) = raw[start..].iter().position(|&b| b == b'"') {
-            return Some(&raw[start..start + end]);
-        }
-    }
-    None
-}
-
-fn extract_v_value(raw: &[u8]) -> Option<&[u8]> {
-    let v_open = find_subsequence(raw, b"<v>")?;
-    let content_start = v_open + 3;
-    let v_close = find_subsequence(&raw[content_start..], b"</v>")?;
-    Some(&raw[content_start..content_start + v_close])
-}
-
+// XLSX cell attributes are single-letter names. Accept both XML quote
+// styles and whitespace around '=' so a shared index cannot look numeric.
 #[inline]
-fn find_attribute(haystack: &[u8], needle: &[u8; 3]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+fn cell_attribute(tag: &[u8], name: u8) -> Result<Option<&[u8]>> {
+    for (i, pair) in tag.windows(2).enumerate() {
+        if pair[1] != name || !pair[0].is_ascii_whitespace() {
+            continue;
+        }
+        let Some(rest) = tag[i + 2..].trim_ascii_start().strip_prefix(b"=") else {
+            continue;
+        };
+        let Some((&quote @ (b'"' | b'\''), value)) = rest.trim_ascii_start().split_first() else {
+            return Err(anyhow!("Invalid cell attribute"));
+        };
+        let end = value
+            .iter()
+            .position(|&v| v == quote)
+            .ok_or_else(|| anyhow!("Unclosed cell attribute"))?;
+        return Ok(Some(&value[..end]));
+    }
+    Ok(None)
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -620,7 +581,7 @@ mod tests {
             ordered,
             pending: Vec::new().into_iter(),
             total_cells: 0,
-            _handles: Vec::new(),
+            handles: Vec::new(),
             strings: Arc::new(StringTable::default()),
             dimensions: Dimensions::default(),
         };
@@ -632,6 +593,35 @@ mod tests {
             }
         }
         assert!(reader.next_cell()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn producer_panic_is_reported_after_queued_cells() -> Result<()> {
+        let (order, ordered) = bounded(1);
+        let (tx, rx) = bounded(1);
+        order.send(Ok(rx)).unwrap();
+        tx.send(vec![Ok(Cell::new((0, 0), Data::Int(7)))]).unwrap();
+        let handle = std::thread::spawn(move || {
+            drop(order);
+            panic!("simulated producer failure");
+        });
+        let mut reader = SheetFastReader {
+            ordered,
+            pending: Vec::new().into_iter(),
+            total_cells: 0,
+            handles: vec![handle],
+            strings: Arc::new(StringTable::default()),
+            dimensions: Dimensions::default(),
+        };
+        assert_eq!(reader.next_cell()?.unwrap().get_value(), &Data::Int(7));
+        assert!(
+            reader
+                .next_cell()
+                .unwrap_err()
+                .to_string()
+                .contains("panicked")
+        );
         Ok(())
     }
 
@@ -678,7 +668,7 @@ mod tests {
         ];
         for raw in non_numeric_lexemes {
             assert_eq!(
-                parse_cell_fragment(raw, 0, true)
+                parse_cell_fragment(raw, 124, true)
                     .unwrap()
                     .raw_numeric_lexeme(),
                 None

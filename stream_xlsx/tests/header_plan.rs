@@ -991,3 +991,213 @@ fn compact_shared_strings_work_with_both_readers_and_strict_batches() -> anyhow:
     }
     Ok(())
 }
+
+#[test]
+fn strict_rejects_nested_values_and_invalid_shared_indices() -> anyhow::Result<()> {
+    for (kind, value, dtype) in [
+        ("n", "1<x/>2", DataType::Int64),
+        ("n", "<x>123</x>", DataType::Int64),
+        ("s", "999", DataType::String),
+        ("s", "bad", DataType::String),
+    ] {
+        let sheet = worksheet(
+            "A1:A2",
+            &format!(
+                r#"<row r="1">{}</row><row r="2"><c r="A2" t="{kind}"><v>{value}</v></c></row>"#,
+                inline("A1", "field")
+            ),
+            &[],
+        );
+        let file =
+            XlsxFixture::with_strings(&[("Fault", &sheet)], Some("<sst><si><t>ok</t></si></sst>"))?;
+        for fast in [false, true] {
+            let result = StrictDataFrameIter::from_workbook_with_schema(
+                Some(8192),
+                file.open()?,
+                Some("Fault"),
+                None,
+                true,
+                None,
+                schema([("field", dtype.clone())]),
+                fast,
+                None,
+            )
+            .and_then(|mut it| it.next().expect("missing row"));
+            let msg = format!("{:#}", result.expect_err("invalid data accepted"));
+            assert!(msg.contains("A2") && msg.contains("Fault"), "{msg}");
+            if value == "999" {
+                assert!(msg.contains("999"), "{msg}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_and_stream_agree_on_whitespace_empty_comments_and_rich_text() -> anyhow::Result<()> {
+    use stream_xlsx::{
+        excel_types::Data, sheet_fast::SheetFastReader, xlsx_stream_lm::XlsxStreamReader,
+    };
+    let sheet = worksheet(
+        "A1:H1",
+        &row(
+            1,
+            r#"<c r="A1"><v> 42 </v></c><c r="B1" t="b"><v> 0 </v></c>
+    <c r="C1"><v></v></c><c r="D1" t="str"><v> a <!-- </c> -->b </v></c>
+    <c r='E1' t = 's'><v> 0 </v></c><c r="F1" t="s"><v>1</v></c>
+    <c r="G1" t="inlineStr"><is><t>漢字</t><rPh sb="0" eb="2"><t>reading</t></rPh></is></c>
+    <c r="H1"><f>1+2</f><v> &#51; </v></c>"#,
+        ),
+        &[],
+    );
+    let file = XlsxFixture::with_strings(
+        &[("S", &sheet)],
+        Some(
+            "<sst><si><t>A\r\nB</t></si><si><r ><t>A</t></r><r ><t>B<!--ignore-->C</t></r></si></sst>",
+        ),
+    )?;
+    let mut a = XlsxStreamReader::new(&file.0, None, None)?;
+    let mut b = SheetFastReader::new(
+        &file.0,
+        None,
+        None,
+        Some(&stream_xlsx::FastConfig {
+            temp_size: 7,
+            chunk_size: 1,
+            ..Default::default()
+        }),
+    )?;
+    for table in [a.string_table(), b.string_table()] {
+        assert_eq!(table.get(0), Some("A\nB"));
+        assert_eq!(table.get(1), Some("ABC"));
+    }
+    for (j, v) in [
+        Data::Int(42),
+        Data::Bool(false),
+        Data::Empty,
+        Data::String(" a b ".into()),
+        Data::SharedStringRef(0),
+        Data::SharedStringRef(1),
+        Data::String("漢字".into()),
+        Data::Int(3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for c in [a.next_cell()?.unwrap(), b.next_cell()?.unwrap()] {
+            assert_eq!(c.get_position(), (0, j as u32));
+            assert_eq!(c.get_value(), &v);
+        }
+    }
+    assert!(a.next_cell()?.is_none() && b.next_cell()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn concurrent_init_publishes_strings_and_styles_together() -> anyhow::Result<()> {
+    let sheet = worksheet("A1", &row(1, &number("A1", 1)), &[]);
+    let file = XlsxFixture::new(&[("S", &sheet)])?;
+    let wb = file.open()?;
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                wb.init().unwrap();
+                assert!(
+                    wb.string_table().is_some()
+                        && wb.cell_xfs().is_some()
+                        && wb.custom_date_numfmts().is_some()
+                );
+            });
+        }
+    });
+    Ok(())
+}
+
+#[test]
+fn failed_style_load_never_publishes_partial_workbook() -> anyhow::Result<()> {
+    let file = XlsxFixture::new(&[("S", "<worksheet><sheetData/></worksheet>")])?;
+    let mut zip = ZipWriter::new_append(File::options().read(true).write(true).open(&file.0)?)?;
+    write_entry(
+        &mut zip,
+        "xl/styles.xml",
+        b"<styleSheet><cellXfs></styleSheet>",
+        SimpleFileOptions::default(),
+    )?;
+    zip.finish()?;
+    let wb = file.open()?;
+    for _ in 0..2 {
+        assert!(wb.init().is_err());
+        assert!(
+            wb.string_table().is_none()
+                && wb.cell_xfs().is_none()
+                && wb.custom_date_numfmts().is_none()
+        );
+    }
+    Ok(())
+}
+
+// Keep sheet selection independent of the developer's local benchmark file.
+fn two_sheet_fixture() -> anyhow::Result<XlsxFixture> {
+    let first = worksheet(
+        "A1:A3",
+        &format!(
+            "{}{}{}",
+            row(1, &inline("A1", "first")),
+            row(2, &number("A2", 7)),
+            row(3, &number("A3", 8))
+        ),
+        &[],
+    );
+    let second = worksheet(
+        "A1:A2",
+        &format!(
+            "{}{}",
+            row(1, &inline("A1", "second")),
+            row(2, &number("A2", 9))
+        ),
+        &[],
+    );
+    XlsxFixture::new(&[("Sheet1", &first), ("Sheet2", &second)])
+}
+
+#[test]
+fn test_workbook_two_sheets() -> anyhow::Result<()> {
+    let file = two_sheet_fixture()?;
+    assert_eq!(file.open()?.sheet_names(), ["Sheet1", "Sheet2"]);
+    Ok(())
+}
+
+#[test]
+fn test_select_sheet() -> anyhow::Result<()> {
+    let file = two_sheet_fixture()?;
+    for fast in [false, true] {
+        let mut it = stream_xlsx::DataFrameIter::from_workbook(
+            Some(1),
+            file.open()?,
+            Some("Sheet1"),
+            None,
+            true,
+            None,
+            fast,
+            None,
+        )?;
+        assert_eq!(it.next().unwrap()?.column("first")?.i64()?.get(0), Some(7));
+        it.select_sheet(Some("Sheet2"), None)?;
+        assert_eq!(it.next().unwrap()?.column("second")?.i64()?.get(0), Some(9));
+        assert!(it.next().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_strings_missing_end_tag_fail_even_after_a_complete_entry() -> anyhow::Result<()> {
+    let file = XlsxFixture::with_strings(
+        &[("S", "<worksheet><sheetData/></worksheet>")],
+        Some("<sst><si><t>first</t></si>"),
+    )?;
+    assert!(file.open()?.init().is_err());
+    assert!(XlsxWorkbook::open_fast(&file.0)?.init().is_err());
+    Ok(())
+}

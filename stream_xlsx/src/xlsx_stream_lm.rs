@@ -452,7 +452,9 @@ impl XlsxStreamReader {
                             result
                         }
                     };
-                    self.read_cell_value(t_attr, is_date)?
+                    self.read_cell_value(t_attr, is_date).map_err(|e| {
+                        e.context(format!("单元格 {}", cell_reference(pos.0, pos.1)))
+                    })?
                 };
                 return Ok(Some(Cell::with_raw_numeric_lexeme(
                     pos,
@@ -550,27 +552,12 @@ impl XlsxStreamReader {
                         b"v",
                         &mut self.value_text,
                     )?;
-                    let text = if t_attr == Some("str") {
-                        self.value_text.as_str()
-                    } else {
-                        self.value_text.trim_ascii()
-                    };
-                    value = if text.is_empty() {
-                        Data::Empty
-                    } else if t_attr == Some("s") {
-                        text.parse::<usize>()
-                            .ok()
-                            .filter(|i| *i < self.strings_count)
-                            .map(Data::SharedStringRef)
-                            .unwrap_or(Data::Empty)
-                    } else {
-                        parse_raw_value(text, t_attr)?
-                    };
-                    if self.preserve_numeric_lexemes
-                        && matches!(value, Data::Int(_) | Data::Float(_))
-                    {
-                        raw_numeric_lexeme = Some(text.into());
-                    }
+                    (value, raw_numeric_lexeme) = parse_cell_text(
+                        &self.value_text,
+                        t_attr,
+                        self.strings_count,
+                        self.preserve_numeric_lexemes,
+                    )?;
                 }
                 Ok(Event::Start(e)) if e.local_name().as_ref() == b"is" => {
                     let text = crate::utils::read_inline_str(

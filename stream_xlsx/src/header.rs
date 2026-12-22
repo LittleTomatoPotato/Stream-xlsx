@@ -237,7 +237,10 @@ pub fn inspect_header_plan(
     let mut deepest_right = None;
     let mut data_right = None;
     let mut previous = None;
-    while let Some(cell) = reader.next_cell()? {
+    while let Some(cell) = reader.next_cell().map_err(|err| {
+        let msg = format!("工作表 '{name}'：{err:#}");
+        err.context(msg)
+    })? {
         let position = cell.get_position();
         if position.0 >= MAX_ROWS || position.1 >= MAX_COLUMNS {
             return Err(HeaderPlanError::InvalidCellCoordinate.into());

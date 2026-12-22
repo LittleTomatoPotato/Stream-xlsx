@@ -119,13 +119,19 @@ fn append_string(buffer: &mut Vec<u8>, ends: &mut Vec<u32>, bytes: &[u8]) -> Res
     Ok(())
 }
 
+#[derive(Debug)]
+struct WorkbookData {
+    strings: Arc<StringTable>,
+    cell_xfs: Arc<Vec<u32>>,
+    custom_date_numfmts: Arc<HashSet<u32>>,
+}
+
 /// 工作簿级共享数据，解析 sheet 列表立即完成，strings/styles 惰性加载。
 #[derive(Debug)]
 pub struct XlsxWorkbook {
     path: PathBuf,
-    strings: OnceLock<Arc<StringTable>>,
-    cell_xfs: OnceLock<Arc<Vec<u32>>>,
-    custom_date_numfmts: OnceLock<Arc<HashSet<u32>>>,
+    data: OnceLock<WorkbookData>,
+    init_lock: std::sync::Mutex<()>,
     sheets: OrderdSheets,
     /// Excel 工作簿是否使用 1904 日期系统。
     is_1904: bool,
@@ -172,9 +178,8 @@ impl XlsxWorkbook {
 
         Ok(Self {
             path,
-            strings: OnceLock::new(),
-            cell_xfs: OnceLock::new(),
-            custom_date_numfmts: OnceLock::new(),
+            data: OnceLock::new(),
+            init_lock: std::sync::Mutex::new(()),
             sheets,
             is_1904,
             fast_shared_strings,
@@ -183,7 +188,15 @@ impl XlsxWorkbook {
 
     /// 惰性加载 sharedStrings 和 styles。线程安全，只执行一次。
     pub fn init(&self) -> Result<()> {
-        if self.strings.get().is_some() {
+        if self.data.get().is_some() {
+            return Ok(());
+        }
+        // Serialize the fallible load. Failure publishes nothing and permits retry.
+        let _guard = self
+            .init_lock
+            .lock()
+            .map_err(|_| anyhow!("Workbook initialization interrupted"))?;
+        if self.data.get().is_some() {
             return Ok(());
         }
 
@@ -199,15 +212,17 @@ impl XlsxWorkbook {
         } else {
             read_xml()?
         };
-        let _ = self.strings.set(Arc::new(strings));
 
         // read_styles is fast enough to stay serial; open a fresh archive.
         let file = std::fs::File::open(&self.path)?;
         let reader = BufReader::new(file);
         let mut archive = ZipArchive::new(reader)?;
         let (cell_xfs, custom_date_numfmts) = Self::read_styles(&mut archive)?;
-        let _ = self.cell_xfs.set(Arc::new(cell_xfs));
-        let _ = self.custom_date_numfmts.set(Arc::new(custom_date_numfmts));
+        let _ = self.data.set(WorkbookData {
+            strings: Arc::new(strings),
+            cell_xfs: Arc::new(cell_xfs),
+            custom_date_numfmts: Arc::new(custom_date_numfmts),
+        });
         Ok(())
     }
 
@@ -222,15 +237,15 @@ impl XlsxWorkbook {
 
     /// Indexed lookup without materializing the compatibility view.
     pub fn string_table(&self) -> Option<&Arc<StringTable>> {
-        self.strings.get()
+        self.data.get().map(|data| &data.strings)
     }
 
     pub fn cell_xfs(&self) -> Option<&Arc<Vec<u32>>> {
-        self.cell_xfs.get()
+        self.data.get().map(|data| &data.cell_xfs)
     }
 
     pub fn custom_date_numfmts(&self) -> Option<&Arc<HashSet<u32>>> {
-        self.custom_date_numfmts.get()
+        self.data.get().map(|data| &data.custom_date_numfmts)
     }
 
     pub fn is_1904(&self) -> bool {
@@ -428,10 +443,9 @@ impl XlsxWorkbook {
             }
         }
 
-        if !accumulate.is_empty() {
-            let _processed =
-                process_complete_sis_concurrent(&accumulate, &mut buffer, &mut offsets, true)?;
-        }
+        // Require a closing </sst> even when the last decoded chunk ended
+        // exactly after a complete entry.
+        process_complete_sis_concurrent(&accumulate, &mut buffer, &mut offsets, true)?;
 
         decompress_handle
             .join()
@@ -552,35 +566,30 @@ impl XlsxWorkbook {
         let mut offsets = Vec::new();
         let mut reader = Reader::from_reader(BufReader::with_capacity(256 * 1024, reader));
         let mut buf = Vec::new();
-        let mut in_si = false;
+        let mut scratch = Vec::new();
         let mut current_text = String::new();
-
+        let mut in_sst = false;
         loop {
             buf.clear();
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Empty(e)) if e.local_name().as_ref() == b"si" => {
-                    append_string(&mut buffer, &mut offsets, b"")?;
+            match reader.read_event_into(&mut buf)? {
+                Event::Start(e) if e.local_name().as_ref() == b"sst" => in_sst = true,
+                Event::Empty(e) if e.local_name().as_ref() == b"si" => {
+                    append_string(&mut buffer, &mut offsets, b"")?
                 }
-                Ok(Event::Start(e)) if e.local_name().as_ref() == b"si" => {
-                    in_si = true;
+                Event::Start(e) if e.local_name().as_ref() == b"si" => {
                     current_text.clear();
-                }
-                Ok(Event::End(e)) if e.local_name().as_ref() == b"si" => {
-                    in_si = false;
-                    append_string(&mut buffer, &mut offsets, current_text.as_bytes())?;
-                    current_text.clear();
-                }
-                Ok(Event::Start(e)) if e.local_name().as_ref() == b"t" && in_si => {
-                    crate::utils::append_text_content(
+                    crate::utils::read_rich_text(
                         &mut reader,
                         &mut buf,
-                        b"t",
+                        &mut scratch,
+                        b"si",
                         &mut current_text,
                     )?;
+                    append_string(&mut buffer, &mut offsets, current_text.as_bytes())?;
                 }
-                Ok(Event::End(e)) if e.local_name().as_ref() == b"sst" => break,
-                Ok(Event::Eof) => break,
-                Err(e) => return Err(anyhow!("XML error in shared strings: {}", e)),
+                Event::End(e) if e.local_name().as_ref() == b"sst" => in_sst = false,
+                Event::Eof if in_sst => return Err(anyhow!("Truncated shared strings XML")),
+                Event::Eof => break,
                 _ => {}
             }
         }
@@ -594,18 +603,21 @@ impl XlsxWorkbook {
     ) -> Result<(Vec<u32>, HashSet<u32>)> {
         let file = match archive.by_name("xl/styles.xml") {
             Ok(f) => f,
-            Err(_) => return Ok((Vec::new(), HashSet::new())),
+            Err(zip::result::ZipError::FileNotFound) => return Ok((Vec::new(), HashSet::new())),
+            Err(err) => return Err(err.into()),
         };
         let mut reader = Reader::from_reader(BufReader::with_capacity(64 * 1024, file));
         let mut buf = Vec::new();
         let mut cell_xfs: Vec<u32> = Vec::new();
         let mut custom_date_numfmts: HashSet<u32> = HashSet::new();
+        let mut in_styles = false;
         let mut in_cell_xfs = false;
         let mut in_num_fmts = false;
 
         loop {
             buf.clear();
             match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) if e.local_name().as_ref() == b"styleSheet" => in_styles = true,
                 Ok(Event::Start(e)) if e.local_name().as_ref() == b"numFmts" => {
                     in_num_fmts = true;
                 }
@@ -639,7 +651,8 @@ impl XlsxWorkbook {
                         .unwrap_or(0);
                     cell_xfs.push(num_fmt_id);
                 }
-                Ok(Event::End(e)) if e.local_name().as_ref() == b"styleSheet" => break,
+                Ok(Event::End(e)) if e.local_name().as_ref() == b"styleSheet" => in_styles = false,
+                Ok(Event::Eof) if in_styles => return Err(anyhow!("Truncated styles XML")),
                 Ok(Event::Eof) => break,
                 Err(e) => return Err(anyhow!("XML error in styles: {}", e)),
                 _ => {}
@@ -650,6 +663,7 @@ impl XlsxWorkbook {
 }
 
 /// Find the first occurrence of `needle` in `haystack` using byte-window comparison.
+#[cfg(test)]
 #[inline]
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
@@ -1536,113 +1550,61 @@ fn shared_string_capacity(head: &[u8], size: usize) -> (usize, usize) {
 }
 
 /// Streaming byte-scanner for `<si><t>...</t></si>` used by the concurrent
-/// fast path.  Performs the same safety checks as `parse_shared_strings_fast`
-/// so that malformed input can be rejected and the caller may fall back.
+/// fast path. Keep the closing tag until EOF and defer complex XML to the reader.
 fn process_complete_sis_concurrent(
     data: &[u8],
     buffer: &mut Vec<u8>,
     offsets: &mut Vec<u32>,
     at_eof: bool,
 ) -> Result<usize> {
+    // Only accelerate plain runs. Anything else (attributes, rich text,
+    // comments, references, CR normalization, namespaces) goes through XML.
     let mut i = 0;
     while i < data.len() {
-        // Common unformatted run. Search for either a tag or an entity
-        // in one SIMD pass. Only consume a complete, literal <si>.
-        if let Some(rest) = data[i..].strip_prefix(b"<si><t>") {
-            let Some(len) = memchr::memchr2(b'<', b'&', rest) else {
-                if at_eof {
-                    return Err(anyhow!("Incomplete shared string at EOF"));
-                }
+        let rest = &data[i..];
+        if let Some(text) = rest.strip_prefix(b"<si><t>") {
+            let Some(len) = memchr::memchr3(b'<', b'&', b'\r', text) else {
                 break;
             };
-            if rest[len..].starts_with(b"</t></si>") {
-                append_string(buffer, offsets, &rest[..len])?;
+            let end = &text[len..];
+            if end.starts_with(b"</t></si>") {
+                std::str::from_utf8(&text[..len])?;
+                append_string(buffer, offsets, &text[..len])?;
                 i += b"<si><t>".len() + len + b"</t></si>".len();
                 continue;
             }
-        }
-        let si_pos = match memchr::memmem::find(&data[i..], b"<si") {
-            Some(p) => p,
-            None => {
-                if at_eof {
-                    return Ok(data.len());
-                }
+            if b"</t></si>".starts_with(end) {
                 break;
             }
-        };
-        // Never skip an empty <si/>: doing so shifts every later index.
-        // Leave incomplete opening tags for the next chunk.
-        let tag = &data[i + si_pos..];
-        if tag.len() < 4 && !at_eof {
-            break;
+            return Err(anyhow!("Shared string requires XML parsing"));
         }
-        if !tag.starts_with(b"<si>") {
-            return Err(anyhow!("Shared string tag needs XML parsing"));
-        }
-        let si_content_start = i + si_pos + 4;
-        let si_end = match find_subsequence(&data[si_content_start..], b"</si>") {
-            Some(p) => p,
-            None => {
-                if at_eof {
-                    return Err(anyhow!("Incomplete shared string at EOF"));
-                }
-                break;
-            }
-        };
-        let si_content = &data[si_content_start..si_content_start + si_end];
-
-        // Rich text / CDATA — fall back to full XML parser
-        if si_content.windows(3).any(|w| w == b"<r>") {
-            return Err(anyhow!("Rich text <r> not supported in fast path"));
-        }
-        if si_content.windows(9).any(|w| w == b"<![CDATA[") {
-            return Err(anyhow!("CDATA not supported in fast path"));
-        }
-
-        let t_pos = match find_subsequence(si_content, b"<t") {
-            Some(p) => p,
-            None => {
-                offsets.push(buffer.len() as u32);
-                i = si_content_start + si_end + 5;
-                continue;
-            }
-        };
-
-        let mut t_start = t_pos + 2;
-        while t_start < si_content.len() && si_content[t_start] != b'>' {
-            if si_content[t_start] == b'&' {
-                return Err(anyhow!("XML entity in <t> attribute not supported"));
-            }
-            t_start += 1;
-        }
-        if t_start >= si_content.len() {
-            return Err(anyhow!("Unclosed <t> tag"));
-        }
-        if t_start > t_pos + 2 && si_content[t_start - 1] == b'/' {
-            offsets.push(buffer.len() as u32);
-            i = si_content_start + si_end + 5;
+        if rest[0].is_ascii_whitespace() {
+            i += 1;
             continue;
         }
-        t_start += 1;
-
-        let t_end = match find_subsequence(&si_content[t_start..], b"</t>") {
-            Some(p) => p,
-            None => {
-                if at_eof {
-                    return Err(anyhow!("No </t> found at EOF"));
-                }
+        if rest.starts_with(b"<sst") || rest.starts_with(b"<?xml") {
+            let Some(end) = memchr::memchr(b'>', rest) else {
                 break;
-            }
-        };
-
-        let text = &si_content[t_start..t_start + t_end];
-        if text.contains(&b'&') {
-            return Err(anyhow!("XML entity in text not supported in fast path"));
+            };
+            i += end + 1;
+            continue;
         }
-
-        append_string(buffer, offsets, text)?;
-
-        i = si_content_start + si_end + 5;
+        if rest.starts_with(b"</sst>") {
+            if at_eof && rest[6..].trim_ascii().is_empty() {
+                return Ok(data.len());
+            }
+            break;
+        }
+        if [b"<si><t>".as_slice(), b"<sst", b"<?xml", b"</sst>"]
+            .iter()
+            .any(|prefix| prefix.starts_with(rest))
+        {
+            break;
+        }
+        return Err(anyhow!("Shared string requires XML parsing"));
+    }
+    if at_eof {
+        return Err(anyhow!("Incomplete shared strings XML"));
     }
     Ok(i)
 }

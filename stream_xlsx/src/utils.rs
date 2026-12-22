@@ -203,9 +203,10 @@ pub(crate) fn append_text_content<R: std::io::BufRead>(
                 }
             }
             Ok(Event::End(e)) if e.local_name().as_ref() == end_tag => break,
+            Ok(Event::Comment(_) | Event::PI(_)) => {}
             Ok(Event::Eof) => return Err(anyhow!("Unexpected EOF in text content")),
             Err(e) => return Err(anyhow!("XML error: {}", e)),
-            _ => {}
+            _ => return Err(anyhow!("Unexpected markup in XML text content")),
         }
     }
     Ok(())
@@ -217,19 +218,80 @@ pub fn read_inline_str<R: std::io::BufRead>(
     scratch_buf: &mut Vec<u8>,
 ) -> Result<String> {
     let mut text = String::new();
+    read_rich_text(xml, cell_buf, scratch_buf, b"is", &mut text)?;
+    Ok(text)
+}
+
+// Inline and shared rich strings have the same runs. Phonetic annotations
+// describe pronunciation and do not belong to the displayed cell value.
+pub(crate) fn read_rich_text<R: std::io::BufRead>(
+    xml: &mut Reader<R>,
+    cell_buf: &mut Vec<u8>,
+    scratch_buf: &mut Vec<u8>,
+    end: &[u8],
+    text: &mut String,
+) -> Result<()> {
     loop {
         cell_buf.clear();
-        match xml.read_event_into(cell_buf) {
-            Ok(Event::Start(e)) if e.local_name().as_ref() == b"t" => {
-                append_text_content(xml, scratch_buf, b"t", &mut text)?;
+        match xml.read_event_into(cell_buf)? {
+            Event::Start(e) if e.local_name().as_ref() == b"rPh" => {
+                xml.read_to_end_into(e.name(), scratch_buf)?;
             }
-            Ok(Event::End(e)) if e.local_name().as_ref() == b"is" => break,
-            Ok(Event::Eof) => return Err(anyhow!("Unexpected EOF in <is>")),
-            Err(e) => return Err(anyhow!("XML error in <is>: {}", e)),
+            Event::Start(e) if e.local_name().as_ref() == b"t" => {
+                append_text_content(xml, scratch_buf, b"t", text)?;
+            }
+            Event::End(e) if e.local_name().as_ref() == end => return Ok(()),
+            Event::Eof => return Err(anyhow!("Unexpected EOF in rich text")),
             _ => {}
         }
     }
-    Ok(text)
+}
+
+pub(crate) fn cell_reference(row: u32, col: u32) -> String {
+    let mut n = col as usize + 1;
+    let mut letters = Vec::with_capacity(3);
+    while n > 0 {
+        let remainder = (n - 1) % 26;
+        letters.push((b'A' + remainder as u8) as char);
+        n = (n - 1) / 26;
+    }
+    letters.reverse();
+    format!("{}{}", letters.into_iter().collect::<String>(), row + 1)
+}
+
+// Normalize only after joining XML events. Keep cached string whitespace
+// and the original numeric spelling consumed by strict numeric adapters.
+pub(crate) fn parse_cell_text(
+    text: &str,
+    kind: Option<&str>,
+    strings_count: usize,
+    preserve_numeric_lexemes: bool,
+) -> Result<(Data, Option<Box<str>>)> {
+    let text = if kind == Some("str") {
+        text
+    } else {
+        text.trim_ascii()
+    };
+    if text.is_empty() {
+        return Ok((Data::Empty, None));
+    }
+    if kind == Some("s") {
+        let index = text
+            .parse::<usize>()
+            .map_err(|_| anyhow!("Invalid shared string index"))?;
+        if index >= strings_count {
+            return Err(anyhow!(
+                "Shared string index {index} out of bounds (count {strings_count})"
+            ));
+        }
+        return Ok((Data::SharedStringRef(index), None));
+    }
+    let value = parse_raw_value(text, kind)?;
+    let raw = (preserve_numeric_lexemes
+        && matches!(kind, None | Some("n"))
+        && matches!(value, Data::Int(_) | Data::Float(_)))
+    .then(|| text.into());
+    Ok((value, raw))
 }
 
 pub fn parse_raw_value(text: &str, t_attr: Option<&str>) -> Result<Data> {

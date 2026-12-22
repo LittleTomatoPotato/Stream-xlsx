@@ -1,6 +1,7 @@
 use crate::{
     excel_types::{Cell, Data, Dimensions},
     sheet_fast::SheetFastReader,
+    utils::cell_reference,
     workbook::{SharedStrings, StringTable, XlsxWorkbook},
     xlsx_stream_lm::XlsxStreamReader,
 };
@@ -712,18 +713,6 @@ fn data_kind(data: &Data) -> &'static str {
         Data::Error(_) => "ExcelError",
         Data::Empty => "Null",
     }
-}
-
-fn cell_reference(row: u32, col: u32) -> String {
-    let mut n = col as usize + 1;
-    let mut letters = Vec::with_capacity(3);
-    while n > 0 {
-        let remainder = (n - 1) % 26;
-        letters.push((b'A' + remainder as u8) as char);
-        n = (n - 1) / 26;
-    }
-    letters.reverse();
-    format!("{}{}", letters.into_iter().collect::<String>(), row + 1)
 }
 
 fn checked_timestamp_in_unit(
@@ -1614,7 +1603,11 @@ fn add_strict_sheet_context(error: anyhow::Error, sheet: &str) -> anyhow::Error 
             error.sheet = Some(sheet.to_string());
             anyhow::Error::new(error)
         }
-        Err(error) => error,
+        Err(error) => {
+            // Include the underlying reason in Display without losing adapter error types.
+            let message = format!("工作表 '{sheet}'：{error:#}");
+            error.context(message)
+        }
     }
 }
 
@@ -2674,14 +2667,7 @@ impl<const STRICT_SCHEMA: bool> DataFrameIter<STRICT_SCHEMA> {
         self.failed = true;
         self.len = 0;
         let sheet = sheet_context_label(self.current_sheet_name.as_deref(), self.current_sheet_idx);
-        let error = add_strict_sheet_context(error, &sheet);
-        if error.downcast_ref::<StrictReadError>().is_some() {
-            Some(Err(error))
-        } else {
-            // 保留既有 Display 的完整信息，同时保留回调错误类型供 ETL downcast。
-            let message = format!("工作表 '{sheet}'：{error}");
-            Some(Err(error.context(message)))
-        }
+        Some(Err(add_strict_sheet_context(error, &sheet)))
     }
 }
 
@@ -3390,64 +3376,6 @@ mod strict_schema_tests {
             assert_eq!(frame.height(), 5);
             assert_eq!(frame.schema().as_ref(), expected.as_ref());
         }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod multi_sheet_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[test]
-    fn test_workbook_two_sheets() -> anyhow::Result<()> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("test_data.xlsx");
-        let wb = XlsxWorkbook::open(&path)?;
-        let names = wb.sheet_names();
-        assert_eq!(names.len(), 2);
-        assert_eq!(names[0], "Sheet1");
-        assert_eq!(names[1], "Sheet2");
-        Ok(())
-    }
-
-    #[test]
-    fn test_select_sheet() -> anyhow::Result<()> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("test_data.xlsx");
-        let wb = Arc::new(XlsxWorkbook::open(&path)?);
-        let mut iter = DataFrameIter::from_workbook(
-            Some(5),
-            Arc::clone(&wb),
-            Some("Sheet1"),
-            None,
-            true,
-            None,
-            false,
-            None,
-        )?;
-
-        let df1 = iter.next().unwrap()?;
-        let rows1 = df1.height();
-        println!(
-            "Sheet1 first batch: {} rows, cols: {:?}",
-            rows1,
-            df1.get_column_names()
-        );
-
-        iter.select_sheet(Some("Sheet2"), None)?;
-        let df2 = iter.next().unwrap()?;
-        let rows2 = df2.height();
-        println!(
-            "Sheet2 first batch: {} rows, cols: {:?}",
-            rows2,
-            df2.get_column_names()
-        );
-
         Ok(())
     }
 }

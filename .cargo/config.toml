@@ -1,2 +1,2 @@
-[build]
-rustflags = ["-C", "target-cpu=native"]
+# Keep the target baseline for portable wheels and cross-compilation.
+# For local-only benchmarks: RUSTFLAGS="-C target-cpu=native" cargo build --release

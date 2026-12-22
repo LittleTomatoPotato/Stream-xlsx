@@ -3093,7 +3093,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stream_xlsx"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "atoi_simd",
@@ -3156,7 +3156,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sxlsx"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "clap",

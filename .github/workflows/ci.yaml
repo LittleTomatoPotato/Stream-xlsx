@@ -114,7 +114,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release ${{ matrix.interpreter || '' }}
+          args: --release --locked ${{ matrix.interpreter || '' }}
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'auto' }}
           working-directory: stream_xlsx_py
@@ -124,11 +124,33 @@ jobs:
         with:
           name: wheel-${{ matrix.suffix }}
           path: stream_xlsx_py/target/wheels/*.whl
+          if-no-files-found: error
+
+  verify-tag:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify main ancestry and package versions
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          python3 - <<'PYTHON'
+          import os, tomllib
+          for path in ("Cargo.toml", "stream_xlsx/Cargo.toml", "stream_xlsx_py/Cargo.toml"):
+              with open(path, "rb") as manifest:
+                  version = tomllib.load(manifest)["package"]["version"]
+              if os.environ["GITHUB_REF_NAME"] != f"v{version}":
+                  raise SystemExit(f"Tag does not match {path} version {version}")
+          PYTHON
 
   release:
-    if: github.event_name == 'push' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
-    needs: [build-wheel]
+    needs: [build-wheel, verify-tag]
     permissions:
       contents: write
     steps:
@@ -150,8 +172,7 @@ jobs:
 
   publish-to-pypi:
     name: Publish to PyPI
-    if: github.event_name == 'push' && startsWith(github.ref_name, 'v') && github.event.base_ref == 'refs/heads/main'
-    needs: [build-wheel]
+    needs: [build-wheel, verify-tag]
     runs-on: ubuntu-latest
     environment:
       name: pypi

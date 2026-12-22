@@ -418,12 +418,8 @@ maturin develop   # 开发模式,直接链接到 .venv
 maturin build --release
 ```
 
-### CI
+### CI 和发布
 
-项目已配置 GitHub Actions(`.github/workflows/`),每次 push/PR 自动运行:
+推送到 main、向 main 提交 PR 或推送 `v*` 标签时，GitHub Actions 会用锁定依赖构建 Linux、Windows、macOS 的 x86_64 和 ARM64 wheel。发布前会核对标签提交是否属于 main 历史，且标签与三个 Cargo 包的版本一致。六项构建和标签检查全部通过后，工作流会创建 GitHub Release 并向 PyPI 发布。
 
-1. `cargo test --workspace`
-2. `cargo build --release`(CLI artifact)
-3. `maturin build --release`(多平台 wheel artifact)
-
-支持平台:Linux x64/ARM64、Windows x64/ARM64、macOS x64/ARM64。
+分发包使用各目标平台的默认 CPU 基线。`memchr` 在 x86_64 上可运行时选择 AVX2，在 ARM64 上使用 NEON。仅供本机运行的构建可使用 `RUSTFLAGS="-C target-cpu=native" cargo build --release`。跨平台构建或发布 wheel 时不要指定宿主机 CPU。

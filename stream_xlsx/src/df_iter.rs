@@ -2324,7 +2324,8 @@ impl<const STRICT_SCHEMA: bool> DataFrameIter<STRICT_SCHEMA> {
             }
         }
 
-        let fast_config = fast.then(|| config.unwrap_or_default());
+        // Preserve automatic scheduling across sheet changes.
+        let fast_config = if fast { config } else { None };
         let cfg_ref = fast_config.as_ref();
         let reader = if fast {
             SheetReader::Fast(SheetFastReader::from_workbook_with_numeric_lexemes(

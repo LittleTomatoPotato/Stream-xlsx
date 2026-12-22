@@ -10,8 +10,59 @@ use std::io::{BufReader, Read};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// Fast mode 运行时配置
+static AUTO_READERS: AtomicUsize = AtomicUsize::new(0);
+
+fn available_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+}
+
+// Only automatic scanners participate. No worker ever waits for a permit:
+// even a paused consumer with a full output queue cannot starve other readers.
+struct AutoReader<'a> {
+    readers: &'a AtomicUsize,
+    cores: usize,
+}
+
+impl<'a> AutoReader<'a> {
+    fn new(readers: &'a AtomicUsize, cores: usize) -> Self {
+        readers.fetch_add(1, Relaxed);
+        Self { readers, cores }
+    }
+
+    fn limit(&self) -> usize {
+        // Workers also wait for input. Allow modest oversubscription across
+        // files, but only launch a worker when batches actually back up.
+        let budget = self.cores * 2;
+        budget
+            .div_ceil(self.readers.load(Relaxed))
+            .min(self.cores)
+            .clamp(1, 10)
+    }
+}
+
+impl Drop for AutoReader<'_> {
+    fn drop(&mut self) {
+        self.readers.fetch_sub(1, Relaxed);
+    }
+}
+
+fn retire_surplus(workers: &AtomicUsize, limit: usize) -> bool {
+    let mut n = workers.load(Relaxed);
+    while n > limit {
+        match workers.compare_exchange_weak(n, n - 1, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(current) => n = current,
+        }
+    }
+    false
+}
+
+/// Fast mode 运行时配置。传入 None 时，同一进程内的自动读取器根据积压和
+/// 活跃读取数调整解析线程上限。显式配置（含 Default）保持独立上限。
 #[derive(Clone, Debug)]
 pub struct FastConfig {
     /// 解析线程上限。根据等待解析的批次数启动线程，空闲时阻塞等待。
@@ -35,9 +86,10 @@ impl FastConfig {
 
     /// 运行时默认值：parallelism = min(8, cores / 2)
     pub fn with_defaults() -> Self {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(8);
+        Self::for_cores(available_threads())
+    }
+
+    fn for_cores(cores: usize) -> Self {
         Self {
             parallelism: (cores / 2).clamp(1, 8),
             chunk_size: 1000,
@@ -112,7 +164,9 @@ impl SheetFastReader {
         config: Option<&FastConfig>,
         preserve_numeric_lexemes: bool,
     ) -> Result<Self> {
-        let default_cfg = FastConfig::default();
+        let cores = available_threads();
+        let default_cfg = FastConfig::for_cores(cores);
+        let automatic = config.is_none();
         let config = config.unwrap_or(&default_cfg);
         if config.parallelism == 0 {
             return Err(anyhow!("FastConfig.parallelism 必须大于 0"));
@@ -155,7 +209,11 @@ impl SheetFastReader {
         };
         let strings = Arc::clone(workbook.string_table().unwrap());
 
-        let queue_cap = config.queue_cap();
+        let auto = automatic.then(|| AutoReader::new(&AUTO_READERS, cores));
+        // Keep queue memory independent of any later increase in worker count.
+        let queue_cap = auto
+            .as_ref()
+            .map_or_else(|| config.queue_cap(), |a| a.limit() + 1);
         let (task_tx, task_rx) = bounded::<Task>(queue_cap);
         let (order_tx, ordered) = bounded(queue_cap);
         let mut handles = Vec::new();
@@ -190,24 +248,31 @@ impl SheetFastReader {
         let strings_count = strings.len();
         let limit = config.parallelism;
         handles.push(std::thread::spawn(move || {
+            let count = AtomicUsize::new(0);
+            let workers = &count;
+            let budget = auto.as_ref();
             std::thread::scope(move |scope| {
-                let mut workers = 0;
-                let mut submit = |data, cells| {
+                let submit = |data, cells| {
                     // Grow only when previous batches still await a worker.
-                    // Surplus workers park in recv, without polling or timers.
-                    if workers < limit && (workers == 0 || task_tx.len() >= workers.min(queue_cap))
+                    let n = workers.load(Relaxed);
+                    if n == 0
+                        || (n < budget.map_or(limit, AutoReader::limit)
+                            && task_tx.len() >= n.min(queue_cap))
                     {
                         let tasks = task_rx.clone();
+                        workers.fetch_add(1, Relaxed);
                         let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
-                            parse_tasks(tasks, strings_count, preserve_numeric_lexemes)
+                            parse_tasks(tasks, strings_count, preserve_numeric_lexemes, || {
+                                // The first worker stays even if a later spawn fails.
+                                n != 0 && budget.is_some_and(|a| retire_surplus(workers, a.limit()))
+                            })
                         });
-                        match worker {
-                            Ok(_) => workers += 1,
-                            Err(err) if workers == 0 => {
+                        if let Err(err) = worker {
+                            workers.fetch_sub(1, Relaxed);
+                            if n == 0 {
                                 let _ = order_tx.send(Err(err.into()));
                                 return false;
                             }
-                            Err(_) => {}
                         }
                     }
                     dispatch(data, cells, &task_tx, &order_tx)
@@ -320,7 +385,12 @@ impl SheetFastReader {
     }
 }
 
-fn parse_tasks(tasks: Receiver<Task>, strings_count: usize, preserve_numeric_lexemes: bool) {
+fn parse_tasks(
+    tasks: Receiver<Task>,
+    strings_count: usize,
+    preserve_numeric_lexemes: bool,
+    should_retire: impl Fn() -> bool,
+) {
     for Task { data, cells, reply } in tasks {
         let batch = if let Some(cells) = cells {
             cells
@@ -346,7 +416,7 @@ fn parse_tasks(tasks: Receiver<Task>, strings_count: usize, preserve_numeric_lex
             }
             out
         };
-        if reply.send(batch).is_err() {
+        if reply.send(batch).is_err() || should_retire() {
             break;
         }
     }
@@ -593,6 +663,33 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn automatic_limits_follow_active_scanners() {
+        let readers = AtomicUsize::new(0);
+        let first = AutoReader::new(&readers, 10);
+        assert_eq!(first.limit(), 10);
+        let others: Vec<_> = (0..3).map(|_| AutoReader::new(&readers, 10)).collect();
+        assert_eq!(first.limit(), 5);
+        assert_eq!(AutoReader::new(&readers, 1).limit(), 1);
+        drop(others);
+        assert_eq!(first.limit(), 10);
+        drop(first);
+        assert_eq!(readers.load(Relaxed), 0);
+        assert_eq!(AutoReader::new(&readers, 64).limit(), 10);
+        assert_eq!(FastConfig::for_cores(10).parallelism, 5);
+    }
+
+    #[test]
+    fn simultaneous_retirement_always_leaves_a_worker() {
+        let workers = AtomicUsize::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| retire_surplus(&workers, 1));
+            }
+        });
+        assert_eq!(workers.load(Relaxed), 1);
+    }
 
     const TEST_FILE: &str = "../test_100w_60c.xlsx";
 

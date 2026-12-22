@@ -1334,3 +1334,48 @@ fn ordinary_inline_runs_match_the_event_reader() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn concurrent_auto_readers_preserve_file_and_row_order_after_early_drop() -> anyhow::Result<()> {
+    let mut files = Vec::new();
+    for id in 0..4 {
+        let mut rows = row(1, r#"<c r="A1" t="inlineStr"><is><t>name</t></is></c>"#);
+        for i in 2..=20001 {
+            rows.push_str(&row(
+                i,
+                &format!(r#"<c r="A{i}" t="inlineStr"><is><t>{id}&amp;&#x5355;{i}</t></is></c>"#),
+            ));
+        }
+        files.push(XlsxFixture::new(&[(
+            "Sheet1",
+            &worksheet("A1:A20001", &rows, &[]),
+        )])?);
+    }
+    let start = std::sync::Barrier::new(files.len());
+    std::thread::scope(|scope| {
+        for (id, file) in files.iter().enumerate() {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                let frames =
+                    stream_xlsx::df_iter_fast(Some(257), &file.0, None, Some(0), true, None, None)
+                        .unwrap();
+                let mut i = 2;
+                for frame in frames {
+                    let frame = frame.unwrap();
+                    let names = frame.column("name").unwrap().str().unwrap();
+                    for index in 0..frame.height() {
+                        let actual = names.get(index);
+                        assert_eq!(actual.unwrap(), format!("{id}&单{i}"));
+                        i += 1;
+                    }
+                    if id == 0 {
+                        return;
+                    }
+                }
+                assert_eq!(i, 20002);
+            });
+        }
+    });
+    Ok(())
+}

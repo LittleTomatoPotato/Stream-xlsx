@@ -249,8 +249,7 @@ impl SheetFastReader {
                         continue;
                     }
 
-                    // C: seek to the byte target and locate one safe row boundary.
-
+                    // Seek to the byte target and locate one safe row boundary.
                     while buf.len() >= target {
                         let Some(offset) =
                             memmem::find(&buf[target.saturating_sub(6)..], b"</row>")
@@ -333,10 +332,11 @@ fn parse_tasks(tasks: Receiver<Task>, strings_count: usize, preserve_numeric_lex
         } else {
             let mut out = Vec::with_capacity(data.len() / 40);
             let mut cursor = 0;
-            while let Some(range) = next_range(&data, &mut cursor) {
+            while let Some((range, header_len)) = next_bounds(&data, &mut cursor) {
                 cursor = range.end;
-                out.push(parse_cell_fragment(
+                out.push(parse_with_header(
                     &data[range],
+                    header_len,
                     strings_count,
                     preserve_numeric_lexemes,
                 ));
@@ -367,6 +367,12 @@ fn dispatch(
 // On a partial tag, leave the cursor at its '<' for the next read.
 // Discard non-cell XML even on sheets with a large prefix or tail.
 fn next_range(buf: &[u8], cursor: &mut usize) -> Option<Range<usize>> {
+    next_bounds(buf, cursor).map(|(range, _)| range)
+}
+
+// The worker uses the opening tag length immediately. Retain the range-only
+// wrapper for the coordinator's fallback without growing its range vector.
+fn next_bounds(buf: &[u8], cursor: &mut usize) -> Option<(Range<usize>, usize)> {
     while let Some(offset) = buf[*cursor..].iter().position(|&b| b == b'<') {
         *cursor += offset;
         let start = *cursor;
@@ -379,9 +385,9 @@ fn next_range(buf: &[u8], cursor: &mut usize) -> Option<Range<usize>> {
         if tag[1] == b'c' && (tag[2].is_ascii_whitespace() || tag[2] == b'>') {
             let end = start + buf[start..].iter().position(|&b| b == b'>')? + 1;
             if buf[end - 2] == b'/' {
-                return Some(start..end);
+                return Some((start..end, end - start));
             }
-            return Some(start..end + cell_end(&buf[end..])?);
+            return Some((start..end + cell_end(&buf[end..])?, end - start));
         }
         *cursor += 1;
     }
@@ -467,12 +473,21 @@ fn parse_cell_fragment(
     strings_count: usize,
     preserve_numeric_lexemes: bool,
 ) -> Result<Cell<Data>> {
-    let (tag, body) = raw.split_at(
-        raw.iter()
-            .position(|&b| b == b'>')
-            .ok_or_else(|| anyhow!("Unclosed cell tag"))?
-            + 1,
-    );
+    let header_len = raw
+        .iter()
+        .position(|&b| b == b'>')
+        .ok_or_else(|| anyhow!("Unclosed cell tag"))?
+        + 1;
+    parse_with_header(raw, header_len, strings_count, preserve_numeric_lexemes)
+}
+
+fn parse_with_header(
+    raw: &[u8],
+    header_len: usize,
+    strings_count: usize,
+    preserve_numeric_lexemes: bool,
+) -> Result<Cell<Data>> {
+    let (tag, body) = raw.split_at(header_len);
     let pos = parse_a1(cell_attribute(tag, b'r')?.ok_or_else(|| anyhow!("Missing r attribute"))?)?;
     if raw.ends_with(b"/>") {
         return Ok(Cell::new(pos, Data::Empty));
@@ -492,6 +507,27 @@ fn parse_body(
     let kind = cell_attribute(tag, b't')?
         .map(std::str::from_utf8)
         .transpose()?;
+    // Only one plain inline run. Complex XML and CR normalization stay
+    // on the event reader. Resolve references once, using the XML entity set.
+    if kind == Some("inlineStr")
+        && let Some(bytes) = body
+            .strip_prefix(b"<is><t>")
+            .and_then(|v| v.strip_suffix(b"</t></is></c>"))
+        && memchr2(b'<', b'\r', bytes).is_none()
+    {
+        let text = quick_xml::escape::unescape_with(
+            std::str::from_utf8(bytes)?,
+            quick_xml::escape::resolve_xml_entity,
+        )?;
+        if text.chars().any(invalid_xml_char) {
+            return Err(anyhow!("Invalid XML character in inline string"));
+        }
+        let value = match text {
+            std::borrow::Cow::Borrowed(v) => PlSmallStr::from_str(v),
+            std::borrow::Cow::Owned(v) => PlSmallStr::from_string(v),
+        };
+        return Ok(Cell::new(pos, Data::String(value)));
+    }
     // Only a literal, single value can bypass XML event handling.
     let simple = body
         .strip_prefix(b"<v>")

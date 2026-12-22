@@ -841,6 +841,8 @@ fn invalid_xml_references_reach_both_readers() -> anyhow::Result<()> {
         "&#xD800;",
         "&#0;",
         "&#1;",
+        "&#xFFFE;",
+        "&#65535;",
         "&#x110000;",
         "&#xZZ;",
         "&amp",
@@ -1287,4 +1289,48 @@ mod worker_scan {
         assert!(r.next_cell()?.is_none());
         Ok(())
     }
+}
+
+#[test]
+fn ordinary_inline_runs_match_the_event_reader() -> anyhow::Result<()> {
+    use stream_xlsx::{
+        excel_types::Data, sheet_fast::SheetFastReader, xlsx_stream_lm::XlsxStreamReader,
+    };
+    let cases = [
+        ("", ""),
+        ("  前 后  ", "  前 后  "),
+        ("a&#35746;&#x5355;ID &amp; &#x1F600;", "a订单ID & 😀"),
+        ("&quot;&lt;&gt;&apos;&amp;#65;", "\"<>'&#65;"),
+        ("A&#13;B", "A\rB"),
+        ("A\r\nB", "A\nB"),
+        ("<![CDATA[&amp;]]>&amp;", "&amp;&"),
+        ("A<!-- </row> -->B", "AB"),
+    ];
+    let rows = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (text, _))| row((i + 1) as u32, &inline(&format!("A{}", i + 1), text)))
+        .collect::<String>();
+    let xml = worksheet("A1:A8", &rows, &[]);
+    let file = XlsxFixture::new(&[("T", &xml)])?;
+    for size in [1, 31, 131072] {
+        let mut stream = XlsxStreamReader::new(&file.0, None, None)?;
+        let mut fast = SheetFastReader::new(
+            &file.0,
+            None,
+            None,
+            Some(&stream_xlsx::FastConfig {
+                temp_size: size,
+                ..Default::default()
+            }),
+        )?;
+        for (_, expected) in cases {
+            let a = stream.next_cell()?.unwrap();
+            let b = fast.next_cell()?.unwrap();
+            assert_eq!(a, b);
+            assert_eq!(b.get_value(), &Data::String(expected.into()));
+        }
+        assert!(fast.next_cell()?.is_none());
+    }
+    Ok(())
 }

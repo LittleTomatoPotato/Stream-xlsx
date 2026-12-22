@@ -171,6 +171,11 @@ pub fn read_text_content<R: std::io::BufRead>(
     Ok(text)
 }
 
+#[inline]
+pub(crate) fn invalid_xml_char(c: char) -> bool {
+    matches!(c, '\0'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
+}
+
 // quick-xml emits references separately. Decode only those events, never the
 // assembled string (CDATA and &amp;#65; must stay literal).
 pub(crate) fn append_text_content<R: std::io::BufRead>(
@@ -186,8 +191,7 @@ pub(crate) fn append_text_content<R: std::io::BufRead>(
             Ok(Event::CData(t)) => text.push_str(&t.xml10_content()?),
             Ok(Event::GeneralRef(r)) => {
                 if let Some(c) = r.resolve_char_ref()? {
-                    if matches!(c, '\0'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
-                    {
+                    if invalid_xml_char(c) {
                         return Err(anyhow!(
                             "Invalid XML character reference U+{:04X}",
                             c as u32
